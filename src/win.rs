@@ -1,6 +1,7 @@
 //! Win32 window manipulation, DWM border compensation, multi-monitor geometry, and DPI scaling.
 
 use std::ffi::c_void;
+use std::num::NonZeroIsize;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -38,10 +39,26 @@ const HALF_DEFAULT_DPI: i32 = 48;
 /// Number of windows tracked by [`RestoreHistory`].
 const HISTORY_CAP: usize = 16;
 
+/// Identity of a top-level window: its non-null `HWND` value.
+///
+/// Windows recycles handles, so an id is only meaningful while its window exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowId(NonZeroIsize);
+
+impl WindowId {
+    fn from_raw(raw: isize) -> Option<Self> {
+        NonZeroIsize::new(raw).map(Self)
+    }
+
+    fn from_hwnd(hwnd: HWND) -> Option<Self> {
+        Self::from_raw(hwnd.0 as isize)
+    }
+}
+
 /// Saved pre-tiled floating bounds and last commanded tile target for a tracked window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HistoryEntry {
-    key: isize,
+    key: WindowId,
     floating_rect: Rect,
     last_target: Option<Rect>,
     /// Insertion order: the entry with the smallest value is the oldest.
@@ -72,16 +89,13 @@ impl RestoreHistory {
 
     /// Returns `true` if `key` currently has a saved floating rectangle in history.
     #[must_use]
-    pub fn has_entry(&self, key: isize) -> bool {
-        key != 0 && self.entries.iter().flatten().any(|e| e.key == key)
+    pub fn has_entry(&self, key: WindowId) -> bool {
+        self.entries.iter().flatten().any(|e| e.key == key)
     }
 
     /// Returns `true` if `current` matches the last target rectangle assigned to `key` by Ortho.
     #[must_use]
-    pub fn is_tracked_at(&self, key: isize, current: Rect) -> bool {
-        if key == 0 {
-            return false;
-        }
+    pub fn is_tracked_at(&self, key: WindowId, current: Rect) -> bool {
         self.entries
             .iter()
             .flatten()
@@ -90,14 +104,11 @@ impl RestoreHistory {
             .is_some_and(|target| current.approx_eq(target))
     }
 
-    /// Records the pre-tiled `floating_rect` for window `key` (`HWND` cast to `isize`).
+    /// Records the pre-tiled `floating_rect` for window `key`.
     ///
     /// Updates the existing entry in-place if `key` is already tracked. Otherwise the new
     /// entry takes a free slot, or replaces the entry that was inserted earliest.
-    pub fn record(&mut self, key: isize, floating_rect: Rect) {
-        if key == 0 {
-            return;
-        }
+    pub fn record(&mut self, key: WindowId, floating_rect: Rect) {
         if let Some(entry) = self.entries.iter_mut().flatten().find(|e| e.key == key) {
             entry.floating_rect = floating_rect;
             return;
@@ -113,20 +124,14 @@ impl RestoreHistory {
     }
 
     /// Updates the last commanded tile `target` for an existing window `key`.
-    pub fn set_last_target(&mut self, key: isize, target: Rect) {
-        if key == 0 {
-            return;
-        }
+    pub fn set_last_target(&mut self, key: WindowId, target: Rect) {
         if let Some(entry) = self.entries.iter_mut().flatten().find(|e| e.key == key) {
             entry.last_target = Some(target);
         }
     }
 
     /// Removes and returns the saved floating [`Rect`] for window `key`, if present.
-    pub fn take(&mut self, key: isize) -> Option<Rect> {
-        if key == 0 {
-            return None;
-        }
+    pub fn take(&mut self, key: WindowId) -> Option<Rect> {
         let slot = self.entries.iter_mut().find(|slot| slot.is_some_and(|e| e.key == key))?;
         slot.take().map(|e| e.floating_rect)
     }
@@ -251,17 +256,18 @@ pub fn is_manageable_hwnd(hwnd: HWND) -> bool {
 
 /// Resolves the active target window: uses `GetForegroundWindow()` if manageable,
 /// or falls back to `fallback` (the last focused user window before opening the tray menu).
-fn resolve_target_hwnd(fallback: Option<HWND>) -> Option<HWND> {
+fn resolve_target(fallback: Option<HWND>) -> Option<(HWND, WindowId)> {
     // SAFETY: `GetForegroundWindow` takes no parameters and returns the current foreground `HWND` or null.
     let fg = unsafe { GetForegroundWindow() };
     if is_manageable_hwnd(fg) {
-        return Some(fg);
+        return WindowId::from_hwnd(fg).map(|id| (fg, id));
     }
     let fb = fallback?;
     if is_manageable_hwnd(fb) {
+        let id = WindowId::from_hwnd(fb)?;
         // SAFETY: `fb` was just verified to be a valid, visible top-level window.
         let _ = unsafe { SetForegroundWindow(fb) };
-        Some(fb)
+        Some((fb, id))
     } else {
         None
     }
@@ -282,11 +288,10 @@ pub fn apply_foreground(
     history: &mut RestoreHistory,
     fallback: Option<HWND>,
 ) -> Result<bool, WinError> {
-    let Some(hwnd) = resolve_target_hwnd(fallback) else {
+    let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
-    let key = hwnd.0 as isize;
-    // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target_hwnd`.
+    // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let (work_area, _) = monitor_rects(monitor)?;
     let physical_gap = scale_gap(monitor, logical_gap);
@@ -340,17 +345,18 @@ pub fn restore_foreground(
     history: &mut RestoreHistory,
     fallback: Option<HWND>,
 ) -> Result<bool, WinError> {
-    let Some(hwnd) = resolve_target_hwnd(fallback) else {
+    let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
-    // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target_hwnd`.
+    // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let (work_area, _) = monitor_rects(monitor)?;
+
     // SAFETY: `hwnd` is a valid window handle.
     let was_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     let _no_anim = was_zoomed.then(|| DwmTransitionGuard::suppress(hwnd));
 
-    if let Some(saved) = history.take(hwnd.0 as isize) {
+    if let Some(saved) = history.take(key) {
         if was_zoomed {
             unmaximize_and_sync_frame(hwnd);
         }
@@ -389,14 +395,14 @@ pub fn move_foreground_monitor(
     history: &mut RestoreHistory,
     fallback: Option<HWND>,
 ) -> Result<bool, WinError> {
-    let Some(hwnd) = resolve_target_hwnd(fallback) else {
+    let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
     let monitors = enumerate_monitors();
     if monitors.len() <= 1 {
         return Ok(false);
     }
-    // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target_hwnd`.
+    // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let src_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let (src_work, _) = monitor_rects(src_mon)?;
     let Some(src_idx) = monitors.iter().position(|&(m, _)| m == src_mon) else {
@@ -408,7 +414,6 @@ pub fn move_foreground_monitor(
         return Ok(false);
     };
 
-    let key = hwnd.0 as isize;
     let src_gap = scale_gap(src_mon, logical_gap);
     let dst_gap = scale_gap(dst_mon, logical_gap);
 
@@ -652,6 +657,16 @@ fn size_u32<T>() -> u32 {
 mod tests {
     use super::*;
 
+    fn id(raw: isize) -> WindowId {
+        WindowId::from_raw(raw).expect("test ids are non-zero")
+    }
+
+    #[test]
+    fn window_id_rejects_the_null_handle() {
+        assert_eq!(WindowId::from_raw(0), None);
+        assert!(WindowId::from_raw(1).is_some());
+    }
+
     #[test]
     fn restore_history_records_tracks_targets_and_takes() {
         let mut hist = RestoreHistory::new();
@@ -659,15 +674,15 @@ mod tests {
         let r2 = Rect { x: 200, y: 220, width: 900, height: 700 };
         let target = Rect { x: 510, y: 215, width: 900, height: 700 };
 
-        hist.record(42, r1);
-        hist.record(42, r2); // In-place update for same HWND key
-        hist.set_last_target(42, target);
+        hist.record(id(42), r1);
+        hist.record(id(42), r2); // In-place update for same HWND key
+        hist.set_last_target(id(42), target);
 
-        assert!(hist.has_entry(42));
-        assert!(hist.is_tracked_at(42, target));
-        assert_eq!(hist.take(42), Some(r2));
-        assert!(!hist.has_entry(42));
-        assert_eq!(hist.take(42), None);
+        assert!(hist.has_entry(id(42)));
+        assert!(hist.is_tracked_at(id(42), target));
+        assert_eq!(hist.take(id(42)), Some(r2));
+        assert!(!hist.has_entry(id(42)));
+        assert_eq!(hist.take(id(42)), None);
     }
 
     #[test]
@@ -676,19 +691,19 @@ mod tests {
         for i in 1..=16_isize {
             #[expect(clippy::cast_possible_truncation)]
             let r = Rect { x: i as i32, y: 0, width: 500, height: 400 };
-            hist.record(i, r);
+            hist.record(id(i), r);
         }
 
         // Free slot 5 and insert key 99: key 1 must NOT be evicted because slot 5 is empty.
-        assert!(hist.take(5).is_some());
-        hist.record(99, Rect { x: 99, y: 0, width: 500, height: 400 });
-        assert!(hist.has_entry(1));
-        assert!(hist.has_entry(99));
+        assert!(hist.take(id(5)).is_some());
+        hist.record(id(99), Rect { x: 99, y: 0, width: 500, height: 400 });
+        assert!(hist.has_entry(id(1)));
+        assert!(hist.has_entry(id(99)));
 
         // Now all 16 slots are full; inserting key 100 evicts slot 1.
-        hist.record(100, Rect { x: 100, y: 0, width: 500, height: 400 });
-        assert_eq!(hist.take(1), None);
-        assert_eq!(hist.take(100), Some(Rect { x: 100, y: 0, width: 500, height: 400 }));
+        hist.record(id(100), Rect { x: 100, y: 0, width: 500, height: 400 });
+        assert_eq!(hist.take(id(1)), None);
+        assert_eq!(hist.take(id(100)), Some(Rect { x: 100, y: 0, width: 500, height: 400 }));
     }
 
     #[test]
@@ -710,17 +725,17 @@ mod tests {
         let mut hist = RestoreHistory::new();
         let rect = Rect { x: 0, y: 0, width: 500, height: 400 };
         for key in 1..=16_isize {
-            hist.record(key, rect);
+            hist.record(id(key), rect);
         }
         // Free the slot holding key 1, then reuse it for key 99.
-        assert!(hist.take(1).is_some());
-        hist.record(99, rect);
+        assert!(hist.take(id(1)).is_some());
+        hist.record(id(99), rect);
         // The history is full again: key 100 must evict key 2, the oldest, not key 99.
-        hist.record(100, rect);
-        assert!(!hist.has_entry(2));
-        assert!(hist.has_entry(3));
-        assert!(hist.has_entry(99));
-        assert!(hist.has_entry(100));
+        hist.record(id(100), rect);
+        assert!(!hist.has_entry(id(2)));
+        assert!(hist.has_entry(id(3)));
+        assert!(hist.has_entry(id(99)));
+        assert!(hist.has_entry(id(100)));
     }
 
     #[test]
