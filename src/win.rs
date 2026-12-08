@@ -519,24 +519,26 @@ fn unmaximize_and_sync_frame(hwnd: HWND) {
     };
 }
 
-/// Queries only the full physical bounds (`rcMonitor`) of `monitor` without appbar IPC calls.
-fn monitor_full_rect(monitor: HMONITOR) -> Result<Rect, WinError> {
+/// Reads the `MONITORINFO` of `monitor`.
+fn monitor_info(monitor: HMONITOR) -> Result<MONITORINFO, WinError> {
     let mut info = MONITORINFO { cbSize: size_u32::<MONITORINFO>(), ..Default::default() };
     // SAFETY: `info.cbSize` is initialized to the exact size of `MONITORINFO`.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
-        return Err(WinError::MonitorInfo);
+    if unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        Ok(info)
+    } else {
+        Err(WinError::MonitorInfo)
     }
-    Ok(from_win_rect(info.rcMonitor))
+}
+
+/// Queries only the full physical bounds (`rcMonitor`) of `monitor` without appbar IPC calls.
+fn monitor_full_rect(monitor: HMONITOR) -> Result<Rect, WinError> {
+    monitor_info(monitor).map(|info| from_win_rect(info.rcMonitor))
 }
 
 /// Queries the monitor's `(work_area, full_area)` in physical pixels, reserving a 1px margin
 /// on any edge that hosts an auto-hide taskbar when `work_area` equals `full_area`.
 fn monitor_rects(monitor: HMONITOR) -> Result<(Rect, Rect), WinError> {
-    let mut info = MONITORINFO { cbSize: size_u32::<MONITORINFO>(), ..Default::default() };
-    // SAFETY: `info.cbSize` is initialized to the exact size of `MONITORINFO`.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
-        return Err(WinError::MonitorInfo);
-    }
+    let info = monitor_info(monitor)?;
     let full = from_win_rect(info.rcMonitor);
     let mut work = from_win_rect(info.rcWork);
     if work == full {
