@@ -5,8 +5,8 @@ use std::num::NonZeroIsize;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -20,11 +20,12 @@ use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsHungAppWindow,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetProcessDPIAware, SetWindowPos, ShowWindow, WS_CAPTION, WS_DISABLED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware,
+    SetWindowPos, ShowWindow, WS_CAPTION, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -39,19 +40,31 @@ const HALF_DEFAULT_DPI: i32 = 48;
 /// Number of windows tracked by [`RestoreHistory`].
 const HISTORY_CAP: usize = 16;
 
-/// Identity of a top-level window: its non-null `HWND` value.
+/// Identity of a top-level window: its non-null `HWND` value plus the thread and process
+/// that own it.
 ///
-/// Windows recycles handles, so an id is only meaningful while its window exists.
+/// Windows recycles handles, so the handle alone can name a different window after the
+/// original one is destroyed. A recycled handle that belongs to another thread or process
+/// compares unequal. A new window created by the same thread under the same handle value
+/// is indistinguishable and is not covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowId(NonZeroIsize);
+pub struct WindowId {
+    handle: NonZeroIsize,
+    thread: u32,
+    process: u32,
+}
 
 impl WindowId {
-    fn from_raw(raw: isize) -> Option<Self> {
-        NonZeroIsize::new(raw).map(Self)
+    fn new(handle: isize, thread: u32, process: u32) -> Option<Self> {
+        NonZeroIsize::new(handle).map(|handle| Self { handle, thread, process })
     }
 
     fn from_hwnd(hwnd: HWND) -> Option<Self> {
-        Self::from_raw(hwnd.0 as isize)
+        let mut process = 0_u32;
+        // SAFETY: `process` is a valid writable `u32`; the call tolerates any `HWND` value
+        // and returns zero for a handle that no longer names a window.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process)) };
+        Self::new(hwnd.0 as isize, thread, process)
     }
 }
 
@@ -68,7 +81,7 @@ struct HistoryEntry {
 /// Fixed-capacity history of pre-tiled floating window positions.
 ///
 /// When full, the entry that was inserted first is replaced.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RestoreHistory {
     entries: [Option<HistoryEntry>; HISTORY_CAP],
     next_seq: u64,
@@ -137,37 +150,56 @@ impl RestoreHistory {
     }
 }
 
-/// RAII guard that suppresses DWM window animations for the duration of a restore/reposition sequence.
-struct DwmTransitionGuard(HWND);
+/// Logs a failed Win32 call that is not fatal for the current command.
+fn log_failure(what: &str, result: windows::core::Result<()>) {
+    if let Err(e) = result {
+        crate::log::line(&format!("{what} failed: {e}"));
+    }
+}
+
+/// Sets `DWMWA_TRANSITIONS_FORCEDISABLED` on `hwnd`.
+fn set_transitions_disabled(hwnd: HWND, disabled: BOOL) {
+    // SAFETY: `disabled` is a valid `BOOL` matching `DWMWA_TRANSITIONS_FORCEDISABLED`.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disabled).cast::<c_void>(),
+            size_u32::<BOOL>(),
+        )
+    };
+    log_failure("DwmSetWindowAttribute(TRANSITIONS_FORCEDISABLED)", result);
+}
+
+/// RAII guard that suppresses DWM window animations for the duration of a
+/// restore/reposition sequence, then puts the previous setting back.
+struct DwmTransitionGuard {
+    hwnd: HWND,
+    previous: BOOL,
+}
 
 impl DwmTransitionGuard {
     fn suppress(hwnd: HWND) -> Self {
-        let disable = BOOL(1);
-        // SAFETY: `disable` is a valid `BOOL` matching `DWMWA_TRANSITIONS_FORCEDISABLED`.
+        let mut previous = BOOL(0);
+        // SAFETY: `previous` is a writable `BOOL`, the type used by
+        // `DWMWA_TRANSITIONS_FORCEDISABLED`.
+        // If the query fails, `previous` stays FALSE, which is the default setting.
         let _ = unsafe {
-            DwmSetWindowAttribute(
+            DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_TRANSITIONS_FORCEDISABLED,
-                (&raw const disable).cast::<c_void>(),
+                (&raw mut previous).cast::<c_void>(),
                 size_u32::<BOOL>(),
             )
         };
-        Self(hwnd)
+        set_transitions_disabled(hwnd, BOOL(1));
+        Self { hwnd, previous }
     }
 }
 
 impl Drop for DwmTransitionGuard {
     fn drop(&mut self) {
-        let enable = BOOL(0);
-        // SAFETY: `enable` is a valid `BOOL` restoring default DWM transition behavior for `self.0`.
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                self.0,
-                DWMWA_TRANSITIONS_FORCEDISABLED,
-                (&raw const enable).cast::<c_void>(),
-                size_u32::<BOOL>(),
-            )
-        };
+        set_transitions_disabled(self.hwnd, self.previous);
     }
 }
 
@@ -192,7 +224,14 @@ impl std::fmt::Display for WinError {
     }
 }
 
-impl std::error::Error for WinError {}
+impl std::error::Error for WinError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::MonitorInfo => None,
+            Self::WindowRect(e) | Self::SetPos(e) => Some(e),
+        }
+    }
+}
 
 /// Enables Per-Monitor V2 DPI awareness for the current process, falling back to system DPI
 /// awareness on older Windows builds if needed.
@@ -212,6 +251,22 @@ pub fn init_dpi() {
     }
 }
 
+/// Returns `true` if DWM reports `hwnd` as cloaked (on another virtual desktop, or a
+/// suspended UWP app), in which case the user cannot see it.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0_u32;
+    // SAFETY: `cloaked` is a writable `u32`, the type used by `DWMWA_CLOAKED`.
+    let queried = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast::<c_void>(),
+            size_u32::<u32>(),
+        )
+    };
+    queried.is_ok() && cloaked != 0
+}
+
 /// Returns `true` if `hwnd` is currently a valid, user-resizable top-level application window.
 #[must_use]
 pub fn is_manageable_hwnd(hwnd: HWND) -> bool {
@@ -220,6 +275,7 @@ pub fn is_manageable_hwnd(hwnd: HWND) -> bool {
         || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
         || !unsafe { IsWindowVisible(hwnd) }.as_bool()
         || unsafe { IsIconic(hwnd) }.as_bool()
+        || is_cloaked(hwnd)
     {
         return false;
     }
@@ -257,7 +313,8 @@ pub fn is_manageable_hwnd(hwnd: HWND) -> bool {
 /// Resolves the active target window: uses `GetForegroundWindow()` if manageable,
 /// or falls back to `fallback` (the last focused user window before opening the tray menu).
 fn resolve_target(fallback: Option<HWND>) -> Option<(HWND, WindowId)> {
-    // SAFETY: `GetForegroundWindow` takes no parameters and returns the current foreground `HWND` or null.
+    // SAFETY: `GetForegroundWindow` takes no parameters and returns the current foreground
+    // `HWND` or null.
     let fg = unsafe { GetForegroundWindow() };
     if is_manageable_hwnd(fg) {
         return WindowId::from_hwnd(fg).map(|id| (fg, id));
@@ -266,6 +323,7 @@ fn resolve_target(fallback: Option<HWND>) -> Option<(HWND, WindowId)> {
     if is_manageable_hwnd(fb) {
         let id = WindowId::from_hwnd(fb)?;
         // SAFETY: `fb` was just verified to be a valid, visible top-level window.
+        // Failure is routine (foreground lock) and the window is still repositioned.
         let _ = unsafe { SetForegroundWindow(fb) };
         Some((fb, id))
     } else {
@@ -293,7 +351,7 @@ pub fn apply_foreground(
     };
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let (work_area, _) = monitor_rects(monitor)?;
+    let work_area = monitor_work_rect(monitor)?;
     let physical_gap = scale_gap(monitor, logical_gap);
 
     // SAFETY: `hwnd` is a valid window handle.
@@ -333,7 +391,8 @@ fn restore_placement(saved: Rect, areas: &[Rect], current_work: Rect) -> (Rect, 
     (tile::clamp_to_work_area(saved, dest), dest != current_work)
 }
 
-/// Restores the focused (or `fallback`) window to its saved pre-tiled floating bounds in `history`.
+/// Restores the focused (or `fallback`) window to its saved pre-tiled floating bounds in
+/// `history`.
 ///
 /// If no saved bounds exist for the window but it is currently maximized via Windows,
 /// unmaximizes it in 0ms.
@@ -350,7 +409,7 @@ pub fn restore_foreground(
     };
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let (work_area, _) = monitor_rects(monitor)?;
+    let work_area = monitor_work_rect(monitor)?;
 
     // SAFETY: `hwnd` is a valid window handle.
     let was_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
@@ -404,7 +463,7 @@ pub fn move_foreground_monitor(
     }
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let src_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let (src_work, _) = monitor_rects(src_mon)?;
+    let src_work = monitor_work_rect(src_mon)?;
     let Some(src_idx) = monitors.iter().position(|&(m, _)| m == src_mon) else {
         return Ok(false);
     };
@@ -471,7 +530,7 @@ unsafe extern "system" fn enum_monitors_proc(
     // SAFETY: `lparam` was constructed from `&raw mut list` in `enumerate_monitors`, and
     // `EnumDisplayMonitors` invokes this callback sequentially on the same thread.
     if let Some(list) = unsafe { list_ptr.as_mut() }
-        && let Ok((work, _)) = monitor_rects(hmonitor)
+        && let Ok(work) = monitor_work_rect(hmonitor)
     {
         list.push((hmonitor, work));
     }
@@ -504,9 +563,10 @@ fn scale_gap(monitor: HMONITOR, logical_gap: i32) -> i32 {
 /// maximized metrics.
 fn unmaximize_and_sync_frame(hwnd: HWND) {
     // SAFETY: `hwnd` is a valid window handle.
+    // The return value is the previous visibility, not an error indicator.
     let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     // SAFETY: Triggers `WM_NCCALCSIZE` / frame recalculation without moving or activating `hwnd`.
-    let _ = unsafe {
+    let result = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -522,6 +582,7 @@ fn unmaximize_and_sync_frame(hwnd: HWND) {
                 | SWP_FRAMECHANGED,
         )
     };
+    log_failure("SetWindowPos(frame sync)", result);
 }
 
 /// Reads the `MONITORINFO` of `monitor`.
@@ -540,16 +601,13 @@ fn monitor_full_rect(monitor: HMONITOR) -> Result<Rect, WinError> {
     monitor_info(monitor).map(|info| from_win_rect(info.rcMonitor))
 }
 
-/// Queries the monitor's `(work_area, full_area)` in physical pixels, reserving a 1px margin
-/// on any edge that hosts an auto-hide taskbar when `work_area` equals `full_area`.
-fn monitor_rects(monitor: HMONITOR) -> Result<(Rect, Rect), WinError> {
+/// Queries the work area of `monitor` in physical pixels, reserving a 1px margin on any edge
+/// that hosts an auto-hide taskbar when the work area equals the full monitor area.
+fn monitor_work_rect(monitor: HMONITOR) -> Result<Rect, WinError> {
     let info = monitor_info(monitor)?;
     let full = from_win_rect(info.rcMonitor);
-    let mut work = from_win_rect(info.rcWork);
-    if work == full {
-        work = adjust_for_autohide(work, info.rcMonitor);
-    }
-    Ok((work, full))
+    let work = from_win_rect(info.rcWork);
+    Ok(if work == full { adjust_for_autohide(work, info.rcMonitor) } else { work })
 }
 
 /// Shrinks `work` by 1px on edges where an auto-hide taskbar is registered on `monitor_rect`.
@@ -609,7 +667,8 @@ fn set_visible_rect(hwnd: HWND, target: Rect) -> Result<(), WinError> {
     let height = target.height + pad_height;
 
     let mut flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-    // SAFETY: `IsHungAppWindow` safely checks whether `hwnd`'s thread has stopped processing messages.
+    // SAFETY: `IsHungAppWindow` safely checks whether the thread of `hwnd` has stopped
+    // processing messages.
     if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
         flags |= SWP_ASYNCWINDOWPOS;
     }
@@ -658,13 +717,28 @@ mod tests {
     use super::*;
 
     fn id(raw: isize) -> WindowId {
-        WindowId::from_raw(raw).expect("test ids are non-zero")
+        WindowId::new(raw, 1, 1).expect("test ids are non-zero")
     }
 
     #[test]
     fn window_id_rejects_the_null_handle() {
-        assert_eq!(WindowId::from_raw(0), None);
-        assert!(WindowId::from_raw(1).is_some());
+        assert_eq!(WindowId::new(0, 1, 1), None);
+        assert!(WindowId::new(1, 1, 1).is_some());
+    }
+
+    #[test]
+    fn recycled_handle_owned_by_another_thread_is_a_different_window() {
+        let mut hist = RestoreHistory::new();
+        let rect = Rect { x: 10, y: 20, width: 500, height: 400 };
+        let old = WindowId::new(7, 100, 10).expect("non-zero handle");
+        let recycled = WindowId::new(7, 200, 20).expect("non-zero handle");
+
+        hist.record(old, rect);
+
+        assert_ne!(old, recycled);
+        assert!(!hist.has_entry(recycled));
+        assert_eq!(hist.take(recycled), None);
+        assert!(hist.has_entry(old));
     }
 
     #[test]
