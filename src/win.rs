@@ -36,7 +36,7 @@ const DEFAULT_DPI: u32 = 96;
 /// Half of [`DEFAULT_DPI`], added before integer division for nearest-integer DPI rounding.
 const HALF_DEFAULT_DPI: i32 = 48;
 
-/// Number of windows tracked in the stack-allocated restore ring buffer.
+/// Number of windows tracked by [`RestoreHistory`].
 const HISTORY_CAP: usize = 16;
 
 /// Saved pre-tiled floating bounds and last commanded tile target for a tracked window.
@@ -45,13 +45,17 @@ struct HistoryEntry {
     key: isize,
     floating_rect: Rect,
     last_target: Option<Rect>,
+    /// Insertion order: the entry with the smallest value is the oldest.
+    seq: u64,
 }
 
-/// Fixed-capacity ring buffer storing pre-tiled floating window positions.
+/// Fixed-capacity history of pre-tiled floating window positions.
+///
+/// When full, the entry that was inserted first is replaced.
 #[derive(Debug, Clone, Copy)]
 pub struct RestoreHistory {
     entries: [Option<HistoryEntry>; HISTORY_CAP],
-    cursor: usize,
+    next_seq: u64,
 }
 
 impl Default for RestoreHistory {
@@ -64,7 +68,7 @@ impl RestoreHistory {
     /// Creates an empty 16-slot restore history buffer on the stack.
     #[must_use]
     pub const fn new() -> Self {
-        Self { entries: [None; HISTORY_CAP], cursor: 0 }
+        Self { entries: [None; HISTORY_CAP], next_seq: 0 }
     }
 
     /// Returns `true` if `key` currently has a saved floating rectangle in history.
@@ -89,8 +93,8 @@ impl RestoreHistory {
 
     /// Records the pre-tiled `floating_rect` for window `key` (`HWND` cast to `isize`).
     ///
-    /// Updates the existing entry in-place if `key` is already tracked, reuses an empty slot
-    /// if one is available, or overwrites the oldest slot in the ring buffer.
+    /// Updates the existing entry in-place if `key` is already tracked. Otherwise the new
+    /// entry takes a free slot, or replaces the entry that was inserted earliest.
     pub fn record(&mut self, key: isize, floating_rect: Rect) {
         if key == 0 {
             return;
@@ -99,15 +103,14 @@ impl RestoreHistory {
             entry.floating_rect = floating_rect;
             return;
         }
-        let new_entry = Some(HistoryEntry { key, floating_rect, last_target: None });
-        if let Some(empty_slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
-            *empty_slot = new_entry;
-            return;
-        }
-        if let Some(slot) = self.entries.get_mut(self.cursor) {
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        let new_entry = Some(HistoryEntry { key, floating_rect, last_target: None, seq });
+        // `None < Some(_)`, so a free slot always wins; otherwise the smallest `seq` does.
+        let victim = self.entries.iter_mut().min_by_key(|slot| slot.as_ref().map(|e| e.seq));
+        if let Some(slot) = victim {
             *slot = new_entry;
         }
-        self.cursor = (self.cursor + 1) % HISTORY_CAP;
     }
 
     /// Updates the last commanded tile `target` for an existing window `key`.
@@ -702,5 +705,23 @@ mod tests {
         // The saved monitor is gone: fall back to the current work area.
         let fallback = Rect { x: 1920, y: 100, width: 960, height: 900 };
         assert_eq!(restore_placement(saved, &[right], right), (fallback, false));
+    }
+
+    #[test]
+    fn eviction_removes_oldest_even_after_slot_reuse() {
+        let mut hist = RestoreHistory::new();
+        let rect = Rect { x: 0, y: 0, width: 500, height: 400 };
+        for key in 1..=16_isize {
+            hist.record(key, rect);
+        }
+        // Free the slot holding key 1, then reuse it for key 99.
+        assert!(hist.take(1).is_some());
+        hist.record(99, rect);
+        // The history is full again: key 100 must evict key 2, the oldest, not key 99.
+        hist.record(100, rect);
+        assert!(!hist.has_entry(2));
+        assert!(hist.has_entry(3));
+        assert!(hist.has_entry(99));
+        assert!(hist.has_entry(100));
     }
 }
