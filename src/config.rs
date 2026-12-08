@@ -8,6 +8,7 @@
 //! last known-good [`Config`] remains active.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -23,6 +24,9 @@ const MAX_GAP: i32 = 128;
 
 /// Default logical gap in pixels at 96 DPI.
 const DEFAULT_GAP: i32 = 8;
+
+/// File modification time and byte size of `config.json`.
+type Stamp = (SystemTime, u64);
 
 /// Top-level user configuration persisted in `%APPDATA%\ortho\config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,11 +95,41 @@ impl Default for HotkeysConfig {
     }
 }
 
+/// Why `config.json` could not be turned into a [`Config`].
+#[derive(Debug)]
+enum ConfigError {
+    /// The file could not be read.
+    Read(std::io::Error),
+    /// The file is not valid JSON for [`Config`].
+    Parse(serde_json::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(e) => write!(f, "cannot read file: {e}"),
+            Self::Parse(e) => write!(f, "invalid JSON: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(e) => Some(e),
+            Self::Parse(e) => Some(e),
+        }
+    }
+}
+
 /// Manages `%APPDATA%\ortho\config.json` and performs zero-allocation `(mtime, size)` checks.
 #[derive(Debug)]
 pub struct ConfigManager {
     path: PathBuf,
-    last_stamp: Option<(SystemTime, u64)>,
+    /// Stamp of the file contents that produced `config`.
+    last_stamp: Option<Stamp>,
+    /// Stamp of the last malformed file that was written to the log.
+    reported_stamp: Option<Stamp>,
     config: Config,
 }
 
@@ -108,13 +142,18 @@ impl ConfigManager {
     }
 
     /// Loads the configuration from an explicit `path`, creating the default file if missing.
+    ///
+    /// A file that cannot be read or parsed is logged and the defaults stay active until the
+    /// file changes.
     #[must_use]
     pub fn load_from(path: PathBuf) -> Self {
         if !path.exists() {
             write_default_config(&path);
         }
-        let config = read_and_parse(&path).unwrap_or_default();
-        Self { path: path.clone(), last_stamp: file_stamp(&path), config }
+        let mut manager =
+            Self { path, last_stamp: None, reported_stamp: None, config: Config::default() };
+        manager.reload();
+        manager
     }
 
     /// Checks whether `config.json` has a different `(mtime, size)` stamp than the last
@@ -125,24 +164,7 @@ impl ConfigManager {
     /// the existing valid configuration and does not advance `last_stamp` so a subsequent fix
     /// with the same timestamp or size still reloads.
     pub fn reload_if_changed(&mut self) -> bool {
-        let Some(stamp) = file_stamp(&self.path) else {
-            return false;
-        };
-        if self.last_stamp == Some(stamp) {
-            return false;
-        }
-        let Some(new_config) = read_and_parse(&self.path) else {
-            // Do NOT advance the stamp: a later fix with the same mtime/size must still reload.
-            crate::log::line("config.json: parse error, keeping last known-good config");
-            return false;
-        };
-        self.last_stamp = Some(stamp);
-        if new_config == self.config {
-            return false;
-        }
-        crate::log::line("config.json: reloaded");
-        self.config = new_config;
-        true
+        self.reload()
     }
 
     /// Returns a reference to the currently active configuration.
@@ -155,6 +177,39 @@ impl ConfigManager {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Re-reads the file when its stamp differs from the last applied one.
+    ///
+    /// Returns `true` when the active configuration changed.
+    fn reload(&mut self) -> bool {
+        let Some(stamp) = file_stamp(&self.path) else {
+            return false;
+        };
+        if self.last_stamp == Some(stamp) {
+            return false;
+        }
+        let new_config = match read_and_parse(&self.path) {
+            Ok(config) => config,
+            Err(e) => {
+                // Do NOT advance `last_stamp`: a later fix with the same mtime/size must
+                // still reload. Report each bad stamp once so hotkey presses do not flood
+                // the log.
+                if self.reported_stamp != Some(stamp) {
+                    self.reported_stamp = Some(stamp);
+                    crate::log::line(&format!("config.json: {e}; keeping the active config"));
+                }
+                return false;
+            }
+        };
+        self.last_stamp = Some(stamp);
+        self.reported_stamp = None;
+        if new_config == self.config {
+            return false;
+        }
+        crate::log::line("config.json: loaded");
+        self.config = new_config;
+        true
     }
 }
 
@@ -185,14 +240,14 @@ fn write_default_config(path: &Path) {
 }
 
 /// Reads and deserializes [`Config`] from `path`, clamping `gap` to valid bounds.
-fn read_and_parse(path: &Path) -> Option<Config> {
-    let raw = fs::read_to_string(path).ok()?;
-    let parsed: Config = serde_json::from_str(&raw).ok()?;
-    Some(parsed.sanitized())
+fn read_and_parse(path: &Path) -> Result<Config, ConfigError> {
+    let raw = fs::read_to_string(path).map_err(ConfigError::Read)?;
+    let parsed: Config = serde_json::from_str(&raw).map_err(ConfigError::Parse)?;
+    Ok(parsed.sanitized())
 }
 
 /// Returns `(mtime, size)` so timestamp-preserving or same-second edits are noticed.
-fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+fn file_stamp(path: &Path) -> Option<Stamp> {
     let meta = fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
@@ -223,6 +278,7 @@ mod tests {
     fn reload_if_changed_recovers_after_bad_json_even_with_identical_stamp() {
         let path = env::temp_dir().join(format!("ortho_test_cfg_{}.json", std::process::id()));
         let _ = fs::remove_file(&path);
+
         let mut mgr = ConfigManager::load_from(path.clone());
         assert_eq!(mgr.config().gap, DEFAULT_GAP);
         assert!(!mgr.reload_if_changed());
@@ -250,6 +306,34 @@ mod tests {
         }
         assert!(mgr.reload_if_changed());
         assert_eq!(mgr.config().gap, 32);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_config_at_startup_recovers_when_fixed() {
+        let path =
+            env::temp_dir().join(format!("ortho_test_cfg_startup_{}.json", std::process::id()));
+        let bad_payload = r#"{ "gap": xx }"#;
+        let fixed_payload = r#"{ "gap": 32 }"#;
+        assert_eq!(bad_payload.len(), fixed_payload.len());
+
+        // The file is already malformed when the manager starts.
+        fs::write(&path, bad_payload).unwrap();
+        let bad_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut mgr = ConfigManager::load_from(path.clone());
+        assert_eq!(mgr.config().gap, DEFAULT_GAP);
+
+        // Fix it with the same byte length and the same mtime: the stamp is identical to
+        // the one seen at startup, so only a manager that did not consume it will reload.
+        fs::write(&path, fixed_payload).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(bad_mtime).unwrap();
+        drop(file);
+
+        assert!(mgr.reload_if_changed());
+        assert_eq!(mgr.config().gap, 32);
+
         let _ = fs::remove_file(&path);
     }
 }
