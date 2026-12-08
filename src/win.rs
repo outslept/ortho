@@ -117,6 +117,20 @@ impl RestoreHistory {
             .is_some_and(|target| current.approx_eq(target))
     }
 
+    /// Decides whether `current` must be saved as the floating bounds of `key` before the
+    /// window is tiled or moved.
+    ///
+    /// A window that was just un-maximized is saved only when it has no entry yet. Any other
+    /// window is saved unless Ortho put it at `current` itself or it already sits on a
+    /// canonical tile (`snapped`).
+    fn should_record(&self, key: WindowId, current: Rect, was_zoomed: bool, snapped: bool) -> bool {
+        if was_zoomed {
+            !self.has_entry(key)
+        } else {
+            !self.is_tracked_at(key, current) && !snapped
+        }
+    }
+
     /// Records the pre-tiled `floating_rect` for window `key`.
     ///
     /// Updates the existing entry in-place if `key` is already tracked. Otherwise the new
@@ -331,6 +345,34 @@ fn resolve_target(fallback: Option<HWND>) -> Option<(HWND, WindowId)> {
     }
 }
 
+/// Returns the rectangle `action` places a window at.
+///
+/// A window that was just un-maximized has no bounds worth comparing with the tiles, so every
+/// action except [`Action::Center`] (which keeps the window's size) starts from its first step.
+fn tile_target(action: Action, work: Rect, current: Rect, was_zoomed: bool, gap: i32) -> Rect {
+    let basis = (!was_zoomed || action == Action::Center).then_some(current);
+    tile::apply_to(action, work, basis, gap)
+}
+
+/// Returns where a window moves when it hops from the `src_work` monitor to `dst_work`.
+///
+/// A window that was maximized stays maximized on the destination; any other window keeps its
+/// canonical tile or its relative floating bounds.
+fn hop_target(
+    current: Rect,
+    was_zoomed: bool,
+    src_work: Rect,
+    src_gap: i32,
+    dst_work: Rect,
+    dst_gap: i32,
+) -> Rect {
+    if was_zoomed {
+        tile::apply(Action::Maximize, dst_work, current, dst_gap)
+    } else {
+        tile::remap_to_screen(current, src_work, src_gap, dst_work, dst_gap)
+    }
+}
+
 /// Applies a tiling `action` to the focused (or `fallback`) window using `logical_gap`
 /// (in 96-DPI pixels, scaled automatically to the target monitor's physical DPI).
 ///
@@ -349,6 +391,7 @@ pub fn apply_foreground(
     let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
+
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let work_area = monitor_work_rect(monitor)?;
@@ -357,26 +400,18 @@ pub fn apply_foreground(
     // SAFETY: `hwnd` is a valid window handle.
     let was_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     let _no_anim = was_zoomed.then(|| DwmTransitionGuard::suppress(hwnd));
+
     if was_zoomed {
         unmaximize_and_sync_frame(hwnd);
     }
 
-    let mut current = visible_rect(hwnd)?;
-    if was_zoomed {
-        if !history.has_entry(key) {
-            history.record(key, current);
-        }
-        if action != Action::Center {
-            // Start Left/Right/Top/Bottom fraction cycling deterministically at 1/2 size.
-            current.width = 0;
-        }
-    } else if !history.is_tracked_at(key, current)
-        && !tile::is_snapped(work_area, current, physical_gap)
-    {
+    let current = visible_rect(hwnd)?;
+    let snapped = tile::is_snapped(work_area, current, physical_gap);
+    if history.should_record(key, current, was_zoomed, snapped) {
         history.record(key, current);
     }
 
-    let target = tile::apply(action, work_area, current, physical_gap);
+    let target = tile_target(action, work_area, current, was_zoomed, physical_gap);
     set_visible_rect(hwnd, target)?;
     history.set_last_target(key, target);
     Ok(true)
@@ -407,6 +442,7 @@ pub fn restore_foreground(
     let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
+
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let work_area = monitor_work_rect(monitor)?;
@@ -434,7 +470,6 @@ pub fn restore_foreground(
         unmaximize_and_sync_frame(hwnd);
         return Ok(true);
     }
-
     Ok(false)
 }
 
@@ -457,16 +492,20 @@ pub fn move_foreground_monitor(
     let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
+
     let monitors = enumerate_monitors();
     if monitors.len() <= 1 {
         return Ok(false);
     }
+
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let src_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let src_work = monitor_work_rect(src_mon)?;
+
     let Some(src_idx) = monitors.iter().position(|&(m, _)| m == src_mon) else {
         return Ok(false);
     };
+
     let len = monitors.len().cast_signed();
     let dst_idx = (src_idx.cast_signed() + step).rem_euclid(len).cast_unsigned();
     let Some(&(dst_mon, dst_work)) = monitors.get(dst_idx) else {
@@ -480,26 +519,23 @@ pub fn move_foreground_monitor(
     let was_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     let _no_anim = was_zoomed.then(|| DwmTransitionGuard::suppress(hwnd));
 
-    let target = if was_zoomed {
+    if was_zoomed {
         unmaximize_and_sync_frame(hwnd);
-        let restored = visible_rect(hwnd)?;
-        if !history.has_entry(key) {
-            history.record(key, restored);
-        }
-        tile::apply(Action::Maximize, dst_work, restored, dst_gap)
-    } else {
-        let current = visible_rect(hwnd)?;
-        if !history.is_tracked_at(key, current) && !tile::is_snapped(src_work, current, src_gap) {
-            history.record(key, current);
-        }
-        tile::remap_to_screen(current, src_work, src_gap, dst_work, dst_gap)
-    };
+    }
+
+    let current = visible_rect(hwnd)?;
+    let snapped = tile::is_snapped(src_work, current, src_gap);
+    if history.should_record(key, current, was_zoomed, snapped) {
+        history.record(key, current);
+    }
+    let target = hop_target(current, was_zoomed, src_work, src_gap, dst_work, dst_gap);
 
     if monitor_dpi(src_mon) != monitor_dpi(dst_mon) {
         // Pass 1: move window onto the destination monitor so Windows sends WM_DPICHANGED
         // and updates the window's DWM invisible border metrics immediately.
         set_visible_rect(hwnd, target)?;
     }
+
     // Pass 2: apply final placement using the destination monitor's frame delta.
     set_visible_rect(hwnd, target)?;
     history.set_last_target(key, target);
@@ -625,6 +661,7 @@ fn adjust_for_autohide(mut work: Rect, monitor_rect: RECT) -> Rect {
         // SAFETY: `data.cbSize` is initialized to `size_of::<APPBARDATA>()`.
         unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &raw mut data) != 0 }
     };
+
     if has_autohide(ABE_LEFT) {
         work.x += 1;
         work.width = (work.width - 1).max(1);
@@ -785,6 +822,7 @@ mod tests {
         let left = Rect { x: 0, y: 0, width: 1920, height: 1080 };
         let right = Rect { x: 1920, y: 0, width: 1920, height: 1080 };
         let saved = Rect { x: 100, y: 100, width: 960, height: 900 };
+
         // The window was moved to the right monitor after it was saved on the left one.
         assert_eq!(restore_placement(saved, &[left, right], right), (saved, true));
         // Still on the monitor it was saved on: nothing special happens.
@@ -801,9 +839,11 @@ mod tests {
         for key in 1..=16_isize {
             hist.record(id(key), rect);
         }
+
         // Free the slot holding key 1, then reuse it for key 99.
         assert!(hist.take(id(1)).is_some());
         hist.record(id(99), rect);
+
         // The history is full again: key 100 must evict key 2, the oldest, not key 99.
         hist.record(id(100), rect);
         assert!(!hist.has_entry(id(2)));
@@ -815,5 +855,57 @@ mod tests {
     #[test]
     fn size_u32_reports_struct_size() {
         assert_eq!(size_u32::<RECT>(), 16);
+    }
+
+    #[test]
+    fn should_record_saves_only_windows_that_are_not_already_known_or_tiled() {
+        let mut hist = RestoreHistory::new();
+        let floating = Rect { x: 140, y: 120, width: 900, height: 650 };
+        let tiled = Rect { x: 8, y: 8, width: 952, height: 1064 };
+        hist.record(id(1), floating);
+        hist.set_last_target(id(1), tiled);
+
+        // Normal window: skip when Ortho put it there or it sits on a tile; save otherwise.
+        assert!(!hist.should_record(id(1), tiled, false, false));
+        assert!(!hist.should_record(id(1), floating, false, true));
+        assert!(hist.should_record(id(1), floating, false, false));
+        assert!(hist.should_record(id(2), floating, false, false));
+
+        // Just un-maximized: save only when there is no entry yet.
+        assert!(!hist.should_record(id(1), floating, true, false));
+        assert!(hist.should_record(id(2), floating, true, false));
+    }
+
+    #[test]
+    fn unmaximized_window_starts_every_cycle_at_its_first_step() {
+        let work = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let floating = Rect { x: 140, y: 120, width: 900, height: 650 };
+        let gap = 8;
+        let first = tile::apply(Action::Left, work, floating, gap);
+        let second = tile::apply(Action::Left, work, first, gap);
+
+        // A normal window already on the first step advances to the second.
+        assert_eq!(tile_target(Action::Left, work, first, false, gap), second);
+        // A just un-maximized window starts at the first step whatever its bounds are.
+        assert_eq!(tile_target(Action::Left, work, first, true, gap), first);
+        assert_eq!(tile_target(Action::Left, work, second, true, gap), first);
+        // Center keeps the window's size either way.
+        let centered = tile_target(Action::Center, work, floating, true, gap);
+        assert_eq!((centered.width, centered.height), (floating.width, floating.height));
+    }
+
+    #[test]
+    fn hop_target_keeps_tiles_and_maximizes_zoomed_windows_on_the_destination() {
+        let src = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let dst = Rect { x: 1920, y: 0, width: 2560, height: 1440 };
+        let floating = Rect { x: 140, y: 120, width: 900, height: 650 };
+        let gap = 8;
+
+        let left_src = tile::apply(Action::Left, src, floating, gap);
+        let left_dst = tile::apply(Action::Left, dst, floating, gap);
+        assert_eq!(hop_target(left_src, false, src, gap, dst, gap), left_dst);
+
+        let padded = Rect { x: 1928, y: 8, width: 2544, height: 1424 };
+        assert_eq!(hop_target(floating, true, src, gap, dst, gap), padded);
     }
 }

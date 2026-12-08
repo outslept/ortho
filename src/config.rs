@@ -189,6 +189,7 @@ impl ConfigManager {
         if self.last_stamp == Some(stamp) {
             return false;
         }
+
         let new_config = match read_and_parse(&self.path) {
             Ok(config) => config,
             Err(e) => {
@@ -202,6 +203,7 @@ impl ConfigManager {
                 return false;
             }
         };
+
         self.last_stamp = Some(stamp);
         self.reported_stamp = None;
         if new_config == self.config {
@@ -221,7 +223,8 @@ fn default_config_path() -> PathBuf {
     )
 }
 
-/// Writes the pretty-printed default configuration to `path`, creating parent directories as needed.
+/// Writes the pretty-printed default configuration to `path`, creating parent directories
+/// as needed.
 fn write_default_config(path: &Path) {
     if let Some(parent) = path.parent()
         && let Err(e) = fs::create_dir_all(parent)
@@ -321,6 +324,7 @@ mod tests {
         // The file is already malformed when the manager starts.
         fs::write(&path, bad_payload).unwrap();
         let bad_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
         let mut mgr = ConfigManager::load_from(path.clone());
         assert_eq!(mgr.config().gap, DEFAULT_GAP);
 

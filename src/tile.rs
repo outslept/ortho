@@ -103,6 +103,15 @@ pub enum Action {
 /// the window's `current` visible bounds, and the physical `gap` in pixels.
 #[must_use]
 pub fn apply(action: Action, screen: Rect, current: Rect, gap: i32) -> Rect {
+    apply_to(action, screen, Some(current), gap)
+}
+
+/// Like [`apply`], for a window whose bounds may not be worth comparing with the tiles.
+///
+/// With `current == None` nothing counts as matching: the cycling actions take their first
+/// step, [`Action::Maximize`] takes the padded area, and [`Action::Center`] fills it.
+#[must_use]
+pub fn apply_to(action: Action, screen: Rect, current: Option<Rect>, gap: i32) -> Rect {
     let g = gap.max(0);
     let inner = inset(screen, g);
     match action {
@@ -115,24 +124,20 @@ pub fn apply(action: Action, screen: Rect, current: Rect, gap: i32) -> Rect {
         Action::BottomLeft => quarter(inner, g, HSide::Left, VSide::Bottom),
         Action::BottomRight => quarter(inner, g, HSide::Right, VSide::Bottom),
         Action::Maximize => {
-            if g > 0
-                && current.approx_eq(inner)
-                && (!current.approx_eq(screen) || current.dist(inner) < current.dist(screen))
-            {
-                screen
-            } else {
-                inner
-            }
+            let edge_to_edge = current.is_some_and(|c| {
+                g > 0
+                    && c.approx_eq(inner)
+                    && (!c.approx_eq(screen) || c.dist(inner) < c.dist(screen))
+            });
+            if edge_to_edge { screen } else { inner }
         }
         Action::Almost => almost_maximize(screen, inner),
         Action::Center => {
             let preserved = center_preserve_size(screen, current, inner);
             let col_third = center_third(inner, g);
-            if current.approx_eq(preserved) && !current.approx_eq(col_third) {
-                col_third
-            } else {
-                preserved
-            }
+            let advance =
+                current.is_some_and(|c| c.approx_eq(preserved) && !c.approx_eq(col_third));
+            if advance { col_third } else { preserved }
         }
     }
 }
@@ -274,10 +279,11 @@ fn v_cycle(inner: Rect, gap: i32, side: VSide) -> [Rect; CYCLE_LEN] {
 }
 
 /// Returns the step after the first one `current` matches, wrapping to the first step;
-/// a `current` that matches no step starts the cycle.
-fn cycle(current: Rect, steps: [Rect; CYCLE_LEN]) -> Rect {
-    let next =
-        steps.iter().position(|&step| current.approx_eq(step)).map_or(0, |i| (i + 1) % CYCLE_LEN);
+/// a `current` that is unknown or matches no step starts the cycle.
+fn cycle(current: Option<Rect>, steps: [Rect; CYCLE_LEN]) -> Rect {
+    let next = current
+        .and_then(|c| steps.iter().position(|&step| c.approx_eq(step)))
+        .map_or(0, |i| (i + 1) % CYCLE_LEN);
     steps[next]
 }
 
@@ -358,10 +364,12 @@ fn almost_maximize(screen: Rect, inner: Rect) -> Rect {
     }
 }
 
-/// Centers `current` within `screen` while clamping its dimensions to `inner`.
-fn center_preserve_size(screen: Rect, current: Rect, inner: Rect) -> Rect {
-    let w = if current.width > 0 { current.width.clamp(1, inner.width) } else { inner.width };
-    let h = if current.height > 0 { current.height.clamp(1, inner.height) } else { inner.height };
+/// Centers a window of `current` size within `screen`, clamping its dimensions to `inner`.
+///
+/// A window of unknown size (`None`) is given the size of `inner`.
+fn center_preserve_size(screen: Rect, current: Option<Rect>, inner: Rect) -> Rect {
+    let w = current.map_or(inner.width, |c| c.width.clamp(1, inner.width));
+    let h = current.map_or(inner.height, |c| c.height.clamp(1, inner.height));
     Rect {
         x: screen.x + (screen.width - w) / 2,
         y: screen.y + (screen.height - h) / 2,
@@ -482,6 +490,7 @@ mod tests {
         let l1 = apply(Action::Left, src, FLOATING, src_gap);
         let l2_src = apply(Action::Left, src, l1, src_gap);
         let remapped = remap_to_screen(l2_src, src, src_gap, dst, dst_gap);
+
         let dst_l1 = apply(Action::Left, dst, FLOATING, dst_gap);
         let expected_dst_l2 = apply(Action::Left, dst, dst_l1, dst_gap);
         assert_eq!(remapped, expected_dst_l2);
@@ -512,17 +521,44 @@ mod tests {
     fn best_overlap_area_picks_monitor_containing_most_of_rect() {
         let left = SCREEN_1080P;
         let right = Rect { x: 1920, y: 0, width: 1920, height: 1080 };
+
         // 1700..2200: 220 px on the left monitor, 280 px on the right one.
         let straddling = Rect { x: 1700, y: 100, width: 500, height: 400 };
         assert_eq!(best_overlap_area(straddling, &[left, right]), Some(right));
+
         // 1500..2000: 420 px on the left monitor, 80 px on the right one.
         let mostly_left = Rect { x: 1500, ..straddling };
         assert_eq!(best_overlap_area(mostly_left, &[left, right]), Some(left));
+
         // Outside every monitor, merely touching an edge, and no candidates at all.
         let far = Rect { x: 9000, y: 0, width: 100, height: 100 };
         let touching = Rect { x: 1920, y: 0, width: 10, height: 10 };
         assert_eq!(best_overlap_area(far, &[left, right]), None);
         assert_eq!(best_overlap_area(touching, &[left]), None);
         assert_eq!(best_overlap_area(straddling, &[]), None);
+    }
+
+    #[test]
+    fn apply_to_without_bounds_starts_cycles_at_the_first_step() {
+        let gap = 8;
+        for action in [Action::Left, Action::Right, Action::Top, Action::Bottom] {
+            let first = apply(action, SCREEN_1080P, FLOATING, gap);
+            let second = apply(action, SCREEN_1080P, first, gap);
+            assert_ne!(first, second);
+            assert_eq!(apply_to(action, SCREEN_1080P, None, gap), first);
+            assert_eq!(apply_to(action, SCREEN_1080P, Some(first), gap), second);
+        }
+    }
+
+    #[test]
+    fn apply_to_without_bounds_maximizes_and_centers_to_the_padded_area() {
+        let gap = 8;
+        let inner = inset(SCREEN_1080P, gap);
+        assert_eq!(apply_to(Action::Maximize, SCREEN_1080P, None, gap), inner);
+        assert_eq!(apply_to(Action::Center, SCREEN_1080P, None, gap), inner);
+        let almost = apply(Action::Almost, SCREEN_1080P, FLOATING, gap);
+        assert_eq!(apply_to(Action::Almost, SCREEN_1080P, None, gap), almost);
+        let known = apply_to(Action::Left, SCREEN_1080P, Some(FLOATING), gap);
+        assert_eq!(known, apply(Action::Left, SCREEN_1080P, FLOATING, gap));
     }
 }
