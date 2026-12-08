@@ -321,6 +321,15 @@ pub fn apply_foreground(
     Ok(true)
 }
 
+/// Returns where to place a restored window and whether that is a different monitor.
+///
+/// The destination is the work area that overlaps `saved` the most, or `current_work` when the
+/// saved rectangle overlaps none of `areas` (for example, its monitor was disconnected).
+fn restore_placement(saved: Rect, areas: &[Rect], current_work: Rect) -> (Rect, bool) {
+    let dest = tile::best_overlap_area(saved, areas).unwrap_or(current_work);
+    (tile::clamp_to_work_area(saved, dest), dest != current_work)
+}
+
 /// Restores the focused (or `fallback`) window to its saved pre-tiled floating bounds in `history`.
 ///
 /// If no saved bounds exist for the window but it is currently maximized via Windows,
@@ -347,7 +356,13 @@ pub fn restore_foreground(
         if was_zoomed {
             unmaximize_and_sync_frame(hwnd);
         }
-        let target = tile::clamp_to_work_area(saved, work_area);
+        let areas: Vec<Rect> = enumerate_monitors().into_iter().map(|(_, work)| work).collect();
+        let (target, crossed) = restore_placement(saved, &areas, work_area);
+        if crossed {
+            // Pass 1: move onto the destination monitor so Windows sends WM_DPICHANGED
+            // and refreshes the invisible border metrics before the final placement.
+            set_visible_rect(hwnd, target)?;
+        }
         set_visible_rect(hwnd, target)?;
         return Ok(true);
     }
@@ -673,5 +688,19 @@ mod tests {
         hist.record(100, Rect { x: 100, y: 0, width: 500, height: 400 });
         assert_eq!(hist.take(1), None);
         assert_eq!(hist.take(100), Some(Rect { x: 100, y: 0, width: 500, height: 400 }));
+    }
+
+    #[test]
+    fn restore_placement_returns_window_to_the_monitor_it_was_saved_on() {
+        let left = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let right = Rect { x: 1920, y: 0, width: 1920, height: 1080 };
+        let saved = Rect { x: 100, y: 100, width: 960, height: 900 };
+        // The window was moved to the right monitor after it was saved on the left one.
+        assert_eq!(restore_placement(saved, &[left, right], right), (saved, true));
+        // Still on the monitor it was saved on: nothing special happens.
+        assert_eq!(restore_placement(saved, &[left, right], left), (saved, false));
+        // The saved monitor is gone: fall back to the current work area.
+        let fallback = Rect { x: 1920, y: 100, width: 960, height: 900 };
+        assert_eq!(restore_placement(saved, &[right], right), (fallback, false));
     }
 }
