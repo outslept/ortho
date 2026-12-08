@@ -10,6 +10,7 @@ pub mod tray;
 pub mod win;
 
 use std::any::Any;
+use std::ffi::OsStr;
 use std::process::ExitCode;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
@@ -97,16 +98,25 @@ fn format_panic(message: &str, location: Option<(&str, u32)>) -> String {
     }
 }
 
+/// Maps the first command-line argument to a tray command identifier.
+///
+/// An argument that is not valid Unicode cannot name a command.
+fn cli_command(arg: &OsStr) -> Option<usize> {
+    arg.to_str().and_then(tray::parse_cli_arg)
+}
+
 fn main() -> ExitCode {
     install_panic_hook();
-    if let Some(arg) = std::env::args().nth(1) {
-        if let Some(cmd_id) = tray::parse_cli_arg(&arg)
+
+    if let Some(arg) = std::env::args_os().nth(1) {
+        if let Some(cmd_id) = cli_command(&arg)
             && tray::send_ipc_command(cmd_id)
         {
             return ExitCode::SUCCESS;
         }
         return ExitCode::FAILURE;
     }
+
     let _instance = match acquire_single_instance() {
         Ok(Startup::Primary(instance)) => instance,
         Ok(Startup::AlreadyRunning) => return ExitCode::SUCCESS,
@@ -115,16 +125,20 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
     win::init_dpi();
+
     let mut config_mgr = ConfigManager::load();
     let mut hotkeys = HotkeyRegistry::register(&config_mgr.config().hotkeys);
     let mut history = RestoreHistory::new();
+
     let tray = Tray::new();
     if tray.is_none() {
         log::line("Tray::new failed: tray icon and IPC unavailable");
     }
 
     let mut msg = MSG::default();
+
     loop {
         // SAFETY: `msg` is a valid writable `MSG` on the stack, and `None` retrieves messages
         // for any window or thread message belonging to the calling thread.
@@ -139,7 +153,6 @@ fn main() -> ExitCode {
 
         if msg.message == WM_HOTKEY {
             refresh_config(&mut config_mgr, &mut hotkeys);
-
             if let Ok(hotkey_id) = i32::try_from(msg.wParam.0)
                 && let Some(cmd) = hotkeys.command_for_id(hotkey_id)
             {
@@ -151,7 +164,6 @@ fn main() -> ExitCode {
 
         if msg.message == WM_APP_TRAY_CMD {
             refresh_config(&mut config_mgr, &mut hotkeys);
-
             if let Some(event) = Tray::decode_event(msg.wParam.0) {
                 match event {
                     TrayEvent::Window(cmd) => {
@@ -205,6 +217,9 @@ fn refresh_config(config_mgr: &mut ConfigManager, hotkeys: &mut HotkeyRegistry) 
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
     use super::*;
 
     #[test]
@@ -232,5 +247,17 @@ mod tests {
         assert!(matches!(acquire_named(&name), Ok(Startup::AlreadyRunning)));
         drop(first);
         assert!(matches!(acquire_named(&name), Ok(Startup::Primary(_))));
+    }
+
+    #[test]
+    fn cli_command_maps_known_names_and_rejects_non_unicode_arguments() {
+        assert_eq!(cli_command(OsStr::new("quit")), tray::parse_cli_arg("quit"));
+        assert!(cli_command(OsStr::new("quit")).is_some());
+        assert_eq!(cli_command(OsStr::new("nonsense")), None);
+
+        // An unpaired surrogate is valid for Windows but not Unicode: `env::args()` panics on it.
+        let lone_surrogate = OsString::from_wide(&[0xD800]);
+        assert_eq!(lone_surrogate.to_str(), None);
+        assert_eq!(cli_command(&lone_surrogate), None);
     }
 }

@@ -78,6 +78,7 @@ fn plan_bindings(cfg: &HotkeysConfig) -> Plan<'_> {
         (&cfg.prev_monitor, Command::PrevMonitor),
         (&cfg.next_monitor, Command::NextMonitor),
     ];
+
     let mut plan = Plan { bindings: Vec::with_capacity(COMMAND_COUNT), skipped: Vec::new() };
     for (id, (spec, cmd)) in (1_i32..).zip(table) {
         let trimmed = spec.trim();
@@ -188,6 +189,7 @@ pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
         if raw_token.is_empty() || raw_token.len() > MAX_TOKEN_LEN || !raw_token.is_ascii() {
             return None;
         }
+
         for (dst, &src) in buf.iter_mut().zip(raw_token.as_bytes()) {
             *dst = src.to_ascii_lowercase();
         }
@@ -220,6 +222,7 @@ fn parse_vk(key: &str) -> Option<u32> {
     {
         return Some(u32::from(byte.to_ascii_uppercase()));
     }
+
     let code = match key {
         "left" => u32::from(VK_LEFT.0),
         "right" => u32::from(VK_RIGHT.0),
@@ -242,9 +245,12 @@ fn parse_vk(key: &str) -> Option<u32> {
     Some(code)
 }
 
-/// Parses function keys `"f1"` through `"f24"`.
+/// Parses function keys `"f1"` through `"f24"`; leading zeros (`"f01"`) are not accepted.
 fn parse_function_key(key: &str) -> Option<u32> {
     let digits = key.strip_prefix('f')?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let num: u32 = digits.parse().ok()?;
     if (1..=24).contains(&num) { Some(u32::from(VK_F1.0) + (num - 1)) } else { None }
 }
@@ -299,5 +305,52 @@ mod tests {
             plan.skipped,
             [("ctrl+alt+left", SkipReason::Duplicate), ("ctrl+alt+nonsense", SkipReason::Invalid),]
         );
+    }
+
+    #[test]
+    fn function_keys_run_from_f1_to_f24_and_reject_leading_zeros() {
+        let vk = |spec: &str| parse_hotkey(spec).map(|(_, vk)| vk);
+        assert_eq!(vk("ctrl+f1"), Some(u32::from(VK_F1.0)));
+        assert_eq!(vk("ctrl+f24"), Some(u32::from(VK_F1.0) + 23));
+        for bad in ["ctrl+f0", "ctrl+f01", "ctrl+f001", "ctrl+f25", "ctrl+f1x"] {
+            assert_eq!(vk(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn malformed_token_lists_are_rejected_without_panicking() {
+        for bad in [
+            "ctrl++a",
+            "+ctrl+a",
+            "ctrl+a+",
+            "ctrl+alt+é",
+            "ctrl+ａ",
+            "   ",
+            "NONE",
+            "ctrl+alt+none",
+        ] {
+            assert_eq!(parse_hotkey(bad), None, "{bad:?}");
+        }
+
+        // One byte over and exactly at `MAX_TOKEN_LEN`: neither names a key, and the fixed
+        // buffer must never be indexed past its end.
+        let overlong = format!("ctrl+{}", "a".repeat(MAX_TOKEN_LEN + 1));
+        let at_limit = format!("ctrl+{}", "a".repeat(MAX_TOKEN_LEN));
+        assert_eq!(parse_hotkey(&overlong), None);
+        assert_eq!(parse_hotkey(&at_limit), None);
+    }
+
+    #[test]
+    fn modifier_aliases_case_and_repeats_are_accepted() {
+        assert_eq!(
+            parse_hotkey("CONTROL + Menu + Return"),
+            Some((MOD_CONTROL | MOD_ALT, u32::from(VK_RETURN.0)))
+        );
+        assert_eq!(
+            parse_hotkey("super+shift+PgDn"),
+            Some((MOD_WIN | MOD_SHIFT, u32::from(VK_NEXT.0)))
+        );
+        assert_eq!(parse_hotkey("ctrl+ctrl+a"), Some((MOD_CONTROL, u32::from(b'A'))));
+        assert_eq!(parse_hotkey("ctrl+="), Some((MOD_CONTROL, u32::from(VK_OEM_PLUS.0))));
     }
 }
