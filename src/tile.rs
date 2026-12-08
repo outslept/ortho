@@ -52,6 +52,17 @@ impl Rect {
             .saturating_add(self.width.abs_diff(other.width))
             .saturating_add(self.height.abs_diff(other.height))
     }
+
+    /// Returns the area of the intersection of `self` and `other`, or `0` if they do not overlap.
+    #[must_use]
+    pub fn overlap_area(self, other: Self) -> i64 {
+        overlap_1d(self.x, self.width, other.x, other.width).saturating_mul(overlap_1d(
+            self.y,
+            self.height,
+            other.y,
+            other.height,
+        ))
+    }
 }
 
 /// Window tiling actions.
@@ -213,6 +224,27 @@ pub fn clamp_to_work_area(rect: Rect, work: Rect) -> Rect {
     let x = rect.x.clamp(work.x, work.x + (work.width - width).max(0));
     let y = rect.y.clamp(work.y, work.y + (work.height - height).max(0));
     Rect { x, y, width, height }
+}
+
+/// Returns the length of the overlap of two 1D segments, or `0` if they only touch or are apart.
+fn overlap_1d(a: i32, a_len: i32, b: i32, b_len: i32) -> i64 {
+    let start = i64::from(a).max(i64::from(b));
+    let end = (i64::from(a) + i64::from(a_len)).min(i64::from(b) + i64::from(b_len));
+    (end - start).max(0)
+}
+
+/// Returns the candidate in `areas` that overlaps `rect` the most, or `None` if none overlap.
+///
+/// On equal overlap the later candidate wins.
+#[must_use]
+pub fn best_overlap_area(rect: Rect, areas: &[Rect]) -> Option<Rect> {
+    areas
+        .iter()
+        .copied()
+        .map(|area| (rect.overlap_area(area), area))
+        .filter(|&(overlap, _)| overlap > 0)
+        .max_by_key(|&(overlap, _)| overlap)
+        .map(|(_, area)| area)
 }
 
 /// Generates all 20 canonical snap rectangles for `screen` and physical gap `g`.
@@ -478,5 +510,23 @@ mod tests {
             let mapped = map_rect_between_screens(FLOATING, SCREEN_1080P, dst);
             assert_eq!(mapped, Rect { x: 100, y: 50, width: 1, height: 1 });
         }
+    }
+
+    #[test]
+    fn best_overlap_area_picks_monitor_containing_most_of_rect() {
+        let left = SCREEN_1080P;
+        let right = Rect { x: 1920, y: 0, width: 1920, height: 1080 };
+        // 1700..2200: 220 px on the left monitor, 280 px on the right one.
+        let straddling = Rect { x: 1700, y: 100, width: 500, height: 400 };
+        assert_eq!(best_overlap_area(straddling, &[left, right]), Some(right));
+        // 1500..2000: 420 px on the left monitor, 80 px on the right one.
+        let mostly_left = Rect { x: 1500, ..straddling };
+        assert_eq!(best_overlap_area(mostly_left, &[left, right]), Some(left));
+        // Outside every monitor, merely touching an edge, and no candidates at all.
+        let far = Rect { x: 9000, y: 0, width: 100, height: 100 };
+        let touching = Rect { x: 1920, y: 0, width: 10, height: 10 };
+        assert_eq!(best_overlap_area(far, &[left, right]), None);
+        assert_eq!(best_overlap_area(touching, &[left]), None);
+        assert_eq!(best_overlap_area(straddling, &[]), None);
     }
 }
