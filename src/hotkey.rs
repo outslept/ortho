@@ -31,6 +31,72 @@ pub enum Command {
     NextMonitor,
 }
 
+/// A hotkey that parsed cleanly and does not clash with an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Planned<'a> {
+    /// `RegisterHotKey` identifier: the 1-based position of the command in the table.
+    id: i32,
+    spec: &'a str,
+    mods: HOT_KEY_MODIFIERS,
+    vk: u32,
+    cmd: Command,
+}
+
+/// Why a non-empty hotkey specification was left out of a [`Plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipReason {
+    Invalid,
+    Duplicate,
+}
+
+/// The hotkeys to register for a [`HotkeysConfig`], plus the specifications that were skipped.
+#[derive(Debug)]
+struct Plan<'a> {
+    bindings: Vec<Planned<'a>>,
+    skipped: Vec<(&'a str, SkipReason)>,
+}
+
+/// Decides which hotkeys of `cfg` are registered, without touching the OS.
+///
+/// Blank and `"none"` specifications are left out silently. Invalid ones and ones that repeat
+/// an earlier combination are reported in `skipped`. Identifiers follow the table order, so a
+/// command keeps its identifier whatever happens to the other commands.
+fn plan_bindings(cfg: &HotkeysConfig) -> Plan<'_> {
+    let table: [(&str, Command); COMMAND_COUNT] = [
+        (&cfg.left, Command::Tile(Action::Left)),
+        (&cfg.right, Command::Tile(Action::Right)),
+        (&cfg.top, Command::Tile(Action::Top)),
+        (&cfg.bottom, Command::Tile(Action::Bottom)),
+        (&cfg.top_left, Command::Tile(Action::TopLeft)),
+        (&cfg.top_right, Command::Tile(Action::TopRight)),
+        (&cfg.bottom_left, Command::Tile(Action::BottomLeft)),
+        (&cfg.bottom_right, Command::Tile(Action::BottomRight)),
+        (&cfg.almost, Command::Tile(Action::Almost)),
+        (&cfg.maximize, Command::Tile(Action::Maximize)),
+        (&cfg.center, Command::Tile(Action::Center)),
+        (&cfg.restore, Command::Restore),
+        (&cfg.prev_monitor, Command::PrevMonitor),
+        (&cfg.next_monitor, Command::NextMonitor),
+    ];
+    let mut plan = Plan { bindings: Vec::with_capacity(COMMAND_COUNT), skipped: Vec::new() };
+    for (id, (spec, cmd)) in (1_i32..).zip(table) {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let Some((mods, vk)) = parse_hotkey(trimmed) else {
+            plan.skipped.push((spec, SkipReason::Invalid));
+            continue;
+        };
+        if plan.bindings.iter().any(|b| (b.mods, b.vk) == (mods, vk)) {
+            plan.skipped.push((spec, SkipReason::Duplicate));
+            continue;
+        }
+        plan.bindings.push(Planned { id, spec, mods, vk, cmd });
+    }
+    plan
+}
+
 /// Active global hotkeys registered on the current Win32 thread.
 ///
 /// Automatically unregisters all bound hotkeys when dropped or rebound.
@@ -60,46 +126,16 @@ impl HotkeyRegistry {
         self.unregister_all();
         self.active_config = Some(cfg.clone());
 
-        let table: [(&str, Command); COMMAND_COUNT] = [
-            (&cfg.left, Command::Tile(Action::Left)),
-            (&cfg.right, Command::Tile(Action::Right)),
-            (&cfg.top, Command::Tile(Action::Top)),
-            (&cfg.bottom, Command::Tile(Action::Bottom)),
-            (&cfg.top_left, Command::Tile(Action::TopLeft)),
-            (&cfg.top_right, Command::Tile(Action::TopRight)),
-            (&cfg.bottom_left, Command::Tile(Action::BottomLeft)),
-            (&cfg.bottom_right, Command::Tile(Action::BottomRight)),
-            (&cfg.almost, Command::Tile(Action::Almost)),
-            (&cfg.maximize, Command::Tile(Action::Maximize)),
-            (&cfg.center, Command::Tile(Action::Center)),
-            (&cfg.restore, Command::Restore),
-            (&cfg.prev_monitor, Command::PrevMonitor),
-            (&cfg.next_monitor, Command::NextMonitor),
-        ];
-
-        let mut seen_combos: [(HOT_KEY_MODIFIERS, u32); COMMAND_COUNT] =
-            [(HOT_KEY_MODIFIERS(0), 0); COMMAND_COUNT];
-        let mut seen_len = 0;
-
-        for (idx, (spec, cmd)) in table.into_iter().enumerate() {
-            let trimmed = spec.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-                continue;
+        let plan = plan_bindings(cfg);
+        for (spec, reason) in &plan.skipped {
+            match reason {
+                SkipReason::Invalid => crate::log::line(&format!("invalid hotkey spec: {spec:?}")),
+                SkipReason::Duplicate => {
+                    crate::log::line(&format!("duplicate hotkey spec skipped: {spec:?}"));
+                }
             }
-            let Some((mods, vk)) = parse_hotkey(trimmed) else {
-                crate::log::line(&format!("invalid hotkey spec: {spec:?}"));
-                continue;
-            };
-            if seen_combos[..seen_len].contains(&(mods, vk)) {
-                crate::log::line(&format!("duplicate hotkey spec skipped: {spec:?}"));
-                continue;
-            }
-            seen_combos[seen_len] = (mods, vk);
-            seen_len += 1;
-
-            let Ok(id) = i32::try_from(idx + 1) else {
-                continue;
-            };
+        }
+        for Planned { id, spec, mods, vk, cmd } in plan.bindings {
             // SAFETY: `None` associates the hotkey with the calling thread's message queue,
             // and `id` is a positive thread-unique hotkey identifier.
             match unsafe { RegisterHotKey(None, id, mods | MOD_NOREPEAT, vk) } {
@@ -156,6 +192,7 @@ pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             *dst = src.to_ascii_lowercase();
         }
         let token = std::str::from_utf8(&buf[..raw_token.len()]).ok()?;
+
         match token {
             "ctrl" | "control" => mods |= MOD_CONTROL,
             "alt" | "menu" => mods |= MOD_ALT,
@@ -242,5 +279,25 @@ mod tests {
         assert!(parse_hotkey("ctrl+alt").is_none()); // Missing key
         assert!(parse_hotkey("ctrl+a+b").is_none()); // Multiple keys
         assert!(parse_hotkey("ctrl+f25").is_none()); // Out-of-range function key
+    }
+
+    #[test]
+    fn plan_skips_blank_invalid_and_duplicate_specs_and_keeps_ids_stable() {
+        let cfg = HotkeysConfig {
+            right: String::from("ctrl+alt+left"), // repeats `left`
+            top: String::from("none"),
+            bottom: String::from("ctrl+alt+nonsense"),
+            ..HotkeysConfig::default()
+        };
+
+        let plan = plan_bindings(&cfg);
+
+        let ids: Vec<i32> = plan.bindings.iter().map(|b| b.id).collect();
+        assert_eq!(ids, [1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(plan.bindings[0].cmd, Command::Tile(Action::Left));
+        assert_eq!(
+            plan.skipped,
+            [("ctrl+alt+left", SkipReason::Duplicate), ("ctrl+alt+nonsense", SkipReason::Invalid),]
+        );
     }
 }
