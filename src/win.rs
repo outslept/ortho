@@ -1,7 +1,6 @@
 //! Win32 window manipulation, DWM border compensation, multi-monitor geometry, and DPI scaling.
 
 use std::ffi::c_void;
-use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -139,15 +138,13 @@ struct DwmTransitionGuard(HWND);
 impl DwmTransitionGuard {
     fn suppress(hwnd: HWND) -> Self {
         let disable = BOOL(1);
-        #[expect(clippy::cast_possible_truncation)]
-        let size = size_of::<BOOL>() as u32;
         // SAFETY: `disable` is a valid `BOOL` matching `DWMWA_TRANSITIONS_FORCEDISABLED`.
         let _ = unsafe {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_TRANSITIONS_FORCEDISABLED,
                 (&raw const disable).cast::<c_void>(),
-                size,
+                size_u32::<BOOL>(),
             )
         };
         Self(hwnd)
@@ -157,15 +154,13 @@ impl DwmTransitionGuard {
 impl Drop for DwmTransitionGuard {
     fn drop(&mut self) {
         let enable = BOOL(0);
-        #[expect(clippy::cast_possible_truncation)]
-        let size = size_of::<BOOL>() as u32;
         // SAFETY: `enable` is a valid `BOOL` restoring default DWM transition behavior for `self.0`.
         let _ = unsafe {
             DwmSetWindowAttribute(
                 self.0,
                 DWMWA_TRANSITIONS_FORCEDISABLED,
                 (&raw const enable).cast::<c_void>(),
-                size,
+                size_u32::<BOOL>(),
             )
         };
     }
@@ -526,8 +521,7 @@ fn unmaximize_and_sync_frame(hwnd: HWND) {
 
 /// Queries only the full physical bounds (`rcMonitor`) of `monitor` without appbar IPC calls.
 fn monitor_full_rect(monitor: HMONITOR) -> Result<Rect, WinError> {
-    #[expect(clippy::cast_possible_truncation)]
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut info = MONITORINFO { cbSize: size_u32::<MONITORINFO>(), ..Default::default() };
     // SAFETY: `info.cbSize` is initialized to the exact size of `MONITORINFO`.
     if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
         return Err(WinError::MonitorInfo);
@@ -538,8 +532,7 @@ fn monitor_full_rect(monitor: HMONITOR) -> Result<Rect, WinError> {
 /// Queries the monitor's `(work_area, full_area)` in physical pixels, reserving a 1px margin
 /// on any edge that hosts an auto-hide taskbar when `work_area` equals `full_area`.
 fn monitor_rects(monitor: HMONITOR) -> Result<(Rect, Rect), WinError> {
-    #[expect(clippy::cast_possible_truncation)]
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut info = MONITORINFO { cbSize: size_u32::<MONITORINFO>(), ..Default::default() };
     // SAFETY: `info.cbSize` is initialized to the exact size of `MONITORINFO`.
     if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
         return Err(WinError::MonitorInfo);
@@ -558,9 +551,8 @@ fn monitor_rects(monitor: HMONITOR) -> Result<(Rect, Rect), WinError> {
 /// mouse hover events when a window is tiled flush to the work area.
 fn adjust_for_autohide(mut work: Rect, monitor_rect: RECT) -> Rect {
     let has_autohide = |edge: u32| -> bool {
-        #[expect(clippy::cast_possible_truncation)]
         let mut data = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
+            cbSize: size_u32::<APPBARDATA>(),
             uEdge: edge,
             rc: monitor_rect,
             ..Default::default()
@@ -631,15 +623,14 @@ fn raw_window_rect(hwnd: HWND) -> Result<Rect, WinError> {
 /// Queries `DWMWA_EXTENDED_FRAME_BOUNDS` (the visible window bounds excluding invisible borders).
 fn dwm_frame_rect(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
-    #[expect(clippy::cast_possible_truncation)]
-    let size = size_of::<RECT>() as u32;
-    // SAFETY: `r` is a valid writable `RECT` matching `size` for `DWMWA_EXTENDED_FRAME_BOUNDS`.
+    // SAFETY: `r` is a valid writable `RECT` matching the size passed for
+    // `DWMWA_EXTENDED_FRAME_BOUNDS`.
     let res = unsafe {
         DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
             (&raw mut r).cast::<c_void>(),
-            size,
+            size_u32::<RECT>(),
         )
     };
     res.is_ok().then(|| from_win_rect(r))
@@ -648,6 +639,11 @@ fn dwm_frame_rect(hwnd: HWND) -> Option<Rect> {
 /// Converts a Win32 `RECT` (`left, top, right, bottom`) to [`tile::Rect`] (`x, y, width, height`).
 const fn from_win_rect(r: RECT) -> Rect {
     Rect { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top }
+}
+
+/// Returns the size of `T` as the `u32` that Win32 `cbSize`-style parameters expect.
+fn size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -723,5 +719,10 @@ mod tests {
         assert!(hist.has_entry(3));
         assert!(hist.has_entry(99));
         assert!(hist.has_entry(100));
+    }
+
+    #[test]
+    fn size_u32_reports_struct_size() {
+        assert_eq!(size_u32::<RECT>(), 16);
     }
 }
