@@ -87,9 +87,8 @@ fn main() -> ExitCode {
         }
 
         if msg.message == WM_HOTKEY {
-            if config_mgr.reload_if_changed() {
-                hotkeys.rebind(&config_mgr.config().hotkeys);
-            }
+            refresh_config(&mut config_mgr, &mut hotkeys);
+
             if let Ok(hotkey_id) = i32::try_from(msg.wParam.0)
                 && let Some(cmd) = hotkeys.command_for_id(hotkey_id)
             {
@@ -100,9 +99,8 @@ fn main() -> ExitCode {
         }
 
         if msg.message == WM_APP_TRAY_CMD {
-            if config_mgr.reload_if_changed() {
-                hotkeys.rebind(&config_mgr.config().hotkeys);
-            }
+            refresh_config(&mut config_mgr, &mut hotkeys);
+
             if let Some(event) = Tray::decode_event(msg.wParam.0) {
                 match event {
                     TrayEvent::Window(cmd) => {
@@ -144,5 +142,12 @@ fn dispatch_command(cmd: Command, gap: i32, history: &mut RestoreHistory, fallba
     };
     if let Err(e) = res {
         log::line(&format!("command {cmd:?} failed: {e}"));
+    }
+}
+
+/// Reloads the configuration if the file changed on disk and rebinds hotkeys to match.
+fn refresh_config(config_mgr: &mut ConfigManager, hotkeys: &mut HotkeyRegistry) {
+    if config_mgr.reload_if_changed() {
+        hotkeys.rebind(&config_mgr.config().hotkeys);
     }
 }
