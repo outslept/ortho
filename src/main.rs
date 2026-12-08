@@ -93,8 +93,8 @@ fn main() -> ExitCode {
             if let Ok(hotkey_id) = i32::try_from(msg.wParam.0)
                 && let Some(cmd) = hotkeys.command_for_id(hotkey_id)
             {
-                let target = Tray::last_active_window();
-                dispatch_command(cmd, config_mgr.config().gap, &mut history, target);
+                // Hotkeys act on the foreground window only; the fallback is for tray and CLI.
+                dispatch_command(cmd, config_mgr.config().gap, &mut history, None);
             }
             continue;
         }
