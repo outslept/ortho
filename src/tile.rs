@@ -182,19 +182,27 @@ pub fn map_rect_between_screens(rect: Rect, src: Rect, dst: Rect) -> Rect {
     let src_h = i64::from(src.height.max(1));
     let dst_w = i64::from(dst.width.max(1));
     let dst_h = i64::from(dst.height.max(1));
-    let rel_x = i64::from(rect.x - src.x);
-    let rel_y = i64::from(rect.y - src.y);
+    let rel_x = i64::from(rect.x) - i64::from(src.x);
+    let rel_y = i64::from(rect.y) - i64::from(src.y);
     let new_x = i64::from(dst.x) + (rel_x * dst_w) / src_w;
     let new_y = i64::from(dst.y) + (rel_y * dst_h) / src_h;
     let new_w = ((i64::from(rect.width) * dst_w) / src_w).clamp(1, dst_w);
     let new_h = ((i64::from(rect.height) * dst_h) / src_h).clamp(1, dst_h);
-    #[expect(clippy::cast_possible_truncation)]
+    // `new_w <= dst_w` and `new_h <= dst_h`, so these ranges are never empty,
+    // even when `dst` has a zero or negative extent.
+    let max_x = i64::from(dst.x) + dst_w - new_w;
+    let max_y = i64::from(dst.y) + dst_h - new_h;
     Rect {
-        x: (new_x as i32).clamp(dst.x, dst.x + dst.width - (new_w as i32)),
-        y: (new_y as i32).clamp(dst.y, dst.y + dst.height - (new_h as i32)),
-        width: new_w as i32,
-        height: new_h as i32,
+        x: saturate_i32(new_x.clamp(i64::from(dst.x), max_x)),
+        y: saturate_i32(new_y.clamp(i64::from(dst.y), max_y)),
+        width: saturate_i32(new_w),
+        height: saturate_i32(new_h),
     }
+}
+
+/// Converts `value` to `i32`, saturating at the type bounds.
+fn saturate_i32(value: i64) -> i32 {
+    i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
 }
 
 /// Clamps `rect` so that its dimensions and coordinates fit inside `work`.
@@ -461,5 +469,14 @@ mod tests {
         let offscreen = Rect { x: 1600, y: 900, width: 800, height: 600 };
         let clamped = clamp_to_work_area(offscreen, work);
         assert_eq!(clamped, Rect { x: 1120, y: 480, width: 800, height: 600 });
+    }
+
+    #[test]
+    fn map_rect_to_degenerate_destination_yields_unit_size() {
+        for (width, height) in [(0, 0), (-5, -5)] {
+            let dst = Rect { x: 100, y: 50, width, height };
+            let mapped = map_rect_between_screens(FLOATING, SCREEN_1080P, dst);
+            assert_eq!(mapped, Rect { x: 100, y: 50, width: 1, height: 1 });
+        }
     }
 }
