@@ -10,6 +10,12 @@ const SNAP_COUNT: usize = 20;
 /// Percentage of screen width and height covered by [`Action::Almost`].
 const ALMOST_PERCENT: i32 = 85;
 
+/// Number of steps in the press cycle of [`Action::Left`] and its siblings.
+const CYCLE_LEN: usize = 3;
+
+/// Fractions `(numerator, denominator)` of the press cycle, in cycling order.
+const CYCLE_FRACTIONS: [(i32, i32); CYCLE_LEN] = [(1, 2), (2, 3), (1, 3)];
+
 /// Horizontal screen side for fractional and quarter tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HSide {
@@ -100,30 +106,10 @@ pub fn apply(action: Action, screen: Rect, current: Rect, gap: i32) -> Rect {
     let g = gap.max(0);
     let inner = inset(screen, g);
     match action {
-        Action::Left => cycle_three(
-            current,
-            h_frac(inner, g, HSide::Left, 1, 2),
-            h_frac(inner, g, HSide::Left, 2, 3),
-            h_frac(inner, g, HSide::Left, 1, 3),
-        ),
-        Action::Right => cycle_three(
-            current,
-            h_frac(inner, g, HSide::Right, 1, 2),
-            h_frac(inner, g, HSide::Right, 2, 3),
-            h_frac(inner, g, HSide::Right, 1, 3),
-        ),
-        Action::Top => cycle_three(
-            current,
-            v_frac(inner, g, VSide::Top, 1, 2),
-            v_frac(inner, g, VSide::Top, 2, 3),
-            v_frac(inner, g, VSide::Top, 1, 3),
-        ),
-        Action::Bottom => cycle_three(
-            current,
-            v_frac(inner, g, VSide::Bottom, 1, 2),
-            v_frac(inner, g, VSide::Bottom, 2, 3),
-            v_frac(inner, g, VSide::Bottom, 1, 3),
-        ),
+        Action::Left => cycle(current, h_cycle(inner, g, HSide::Left)),
+        Action::Right => cycle(current, h_cycle(inner, g, HSide::Right)),
+        Action::Top => cycle(current, v_cycle(inner, g, VSide::Top)),
+        Action::Bottom => cycle(current, v_cycle(inner, g, VSide::Bottom)),
         Action::TopLeft => quarter(inner, g, HSide::Left, VSide::Top),
         Action::TopRight => quarter(inner, g, HSide::Right, VSide::Top),
         Action::BottomLeft => quarter(inner, g, HSide::Left, VSide::Bottom),
@@ -178,7 +164,6 @@ pub fn remap_to_screen(
         .enumerate()
         .filter(|&(_, &target)| current.approx_eq(target))
         .min_by_key(|&(_, &target)| current.dist(target));
-
     if let Some((idx, _)) = best_match {
         snap_table(dst_screen, dg)[idx]
     } else {
@@ -250,19 +235,23 @@ pub fn best_overlap_area(rect: Rect, areas: &[Rect]) -> Option<Rect> {
 /// Generates all 20 canonical snap rectangles for `screen` and physical gap `g`.
 fn snap_table(screen: Rect, g: i32) -> [Rect; SNAP_COUNT] {
     let inner = inset(screen, g);
+    let [left_half, left_two_thirds, left_third] = h_cycle(inner, g, HSide::Left);
+    let [right_half, right_two_thirds, right_third] = h_cycle(inner, g, HSide::Right);
+    let [top_half, top_two_thirds, top_third] = v_cycle(inner, g, VSide::Top);
+    let [bottom_half, bottom_two_thirds, bottom_third] = v_cycle(inner, g, VSide::Bottom);
     [
-        h_frac(inner, g, HSide::Left, 1, 2),
-        h_frac(inner, g, HSide::Left, 2, 3),
-        h_frac(inner, g, HSide::Left, 1, 3),
-        h_frac(inner, g, HSide::Right, 1, 2),
-        h_frac(inner, g, HSide::Right, 2, 3),
-        h_frac(inner, g, HSide::Right, 1, 3),
-        v_frac(inner, g, VSide::Top, 1, 2),
-        v_frac(inner, g, VSide::Top, 2, 3),
-        v_frac(inner, g, VSide::Top, 1, 3),
-        v_frac(inner, g, VSide::Bottom, 1, 2),
-        v_frac(inner, g, VSide::Bottom, 2, 3),
-        v_frac(inner, g, VSide::Bottom, 1, 3),
+        left_half,
+        left_two_thirds,
+        left_third,
+        right_half,
+        right_two_thirds,
+        right_third,
+        top_half,
+        top_two_thirds,
+        top_third,
+        bottom_half,
+        bottom_two_thirds,
+        bottom_third,
         quarter(inner, g, HSide::Left, VSide::Top),
         quarter(inner, g, HSide::Right, VSide::Top),
         quarter(inner, g, HSide::Left, VSide::Bottom),
@@ -274,15 +263,22 @@ fn snap_table(screen: Rect, g: i32) -> [Rect; SNAP_COUNT] {
     ]
 }
 
-/// Cycles `first -> second -> third -> first` based on `current`.
-const fn cycle_three(current: Rect, first: Rect, second: Rect, third: Rect) -> Rect {
-    if current.approx_eq(first) {
-        second
-    } else if current.approx_eq(second) {
-        third
-    } else {
-        first
-    }
+/// The horizontal press cycle of `side` in cycling order.
+fn h_cycle(inner: Rect, gap: i32, side: HSide) -> [Rect; CYCLE_LEN] {
+    CYCLE_FRACTIONS.map(|(num, den)| h_frac(inner, gap, side, num, den))
+}
+
+/// The vertical press cycle of `side` in cycling order.
+fn v_cycle(inner: Rect, gap: i32, side: VSide) -> [Rect; CYCLE_LEN] {
+    CYCLE_FRACTIONS.map(|(num, den)| v_frac(inner, gap, side, num, den))
+}
+
+/// Returns the step after the first one `current` matches, wrapping to the first step;
+/// a `current` that matches no step starts the cycle.
+fn cycle(current: Rect, steps: [Rect; CYCLE_LEN]) -> Rect {
+    let next =
+        steps.iter().position(|&step| current.approx_eq(step)).map_or(0, |i| (i + 1) % CYCLE_LEN);
+    steps[next]
 }
 
 /// Shrinks `r` by `gap` on all four sides, clamping width and height to at least `1`.

@@ -1,5 +1,5 @@
-//! Ortho (`orthowm`) binary entrypoint, CLI IPC client, single-instance guard, and Win32 message loop.
-
+//! Ortho (`orthowm`) binary entrypoint: CLI IPC client, single-instance guard
+//! and the Win32 message loop.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod config;
@@ -9,6 +9,7 @@ pub mod tile;
 pub mod tray;
 pub mod win;
 
+use std::any::Any;
 use std::process::ExitCode;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
@@ -16,7 +17,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage, WM_HOTKEY,
 };
-use windows::core::w;
+use windows::core::{HSTRING, h};
 
 use crate::config::ConfigManager;
 use crate::hotkey::{Command, HotkeyRegistry};
@@ -35,21 +36,69 @@ impl Drop for SingleInstance {
     }
 }
 
-/// Acquires a session-local named mutex so launching `orthowm` twice exits cleanly
-/// instead of competing for global hotkeys.
-fn acquire_single_instance() -> Option<SingleInstance> {
-    // SAFETY: Creates or opens a session-local named Win32 mutex with default security attributes.
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\OrthoWindowManagerMutex")) }.ok()?;
+/// Outcome of trying to become the one running instance.
+enum Startup {
+    /// This process owns the mutex and must run the window manager.
+    Primary(SingleInstance),
+    /// Another instance in this session already holds the mutex.
+    AlreadyRunning,
+}
+
+/// Creates or opens the session-local mutex `name` and reports who owns it.
+///
+/// A creation failure is an error, distinct from [`Startup::AlreadyRunning`], so the caller can
+/// tell "someone else is running" apart from "the guard itself is broken".
+fn acquire_named(name: &HSTRING) -> windows::core::Result<Startup> {
+    // SAFETY: Creates or opens a session-local named Win32 mutex with default security
+    // attributes; `name` is a valid NUL-terminated wide string for the whole call.
+    let handle = unsafe { CreateMutexW(None, false, name) }?;
     // SAFETY: `GetLastError` reads the calling thread's last-error code set by `CreateMutexW`.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         // SAFETY: `handle` is valid and must be closed before exiting the duplicate instance.
         let _ = unsafe { CloseHandle(handle) };
-        return None;
+        return Ok(Startup::AlreadyRunning);
     }
-    Some(SingleInstance(handle))
+    Ok(Startup::Primary(SingleInstance(handle)))
+}
+
+/// Acquires the session-local mutex so launching `orthowm` twice exits cleanly
+/// instead of competing for global hotkeys.
+fn acquire_single_instance() -> windows::core::Result<Startup> {
+    acquire_named(h!("Local\\OrthoWindowManagerMutex"))
+}
+
+/// Routes panics into the log file and then runs the previously installed hook.
+///
+/// A release build has no console, so without this a panic ends the process silently.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info.location().map(|l| (l.file(), l.line()));
+        let message = panic_message(info.payload());
+        log::line(&format_panic(message, location));
+        default_hook(info);
+    }));
+}
+
+/// Extracts the text of a panic payload; only `&str` and `String` payloads carry one.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string payload")
+}
+
+/// Formats one log line for a panic at `location` (`file`, `line`).
+fn format_panic(message: &str, location: Option<(&str, u32)>) -> String {
+    match location {
+        Some((file, line)) => format!("panic at {file}:{line}: {message}"),
+        None => format!("panic at <unknown location>: {message}"),
+    }
 }
 
 fn main() -> ExitCode {
+    install_panic_hook();
     if let Some(arg) = std::env::args().nth(1) {
         if let Some(cmd_id) = tray::parse_cli_arg(&arg)
             && tray::send_ipc_command(cmd_id)
@@ -58,13 +107,15 @@ fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
-
-    let Some(_instance) = acquire_single_instance() else {
-        return ExitCode::SUCCESS;
+    let _instance = match acquire_single_instance() {
+        Ok(Startup::Primary(instance)) => instance,
+        Ok(Startup::AlreadyRunning) => return ExitCode::SUCCESS,
+        Err(e) => {
+            log::line(&format!("single-instance mutex unavailable: {e}"));
+            return ExitCode::FAILURE;
+        }
     };
-
     win::init_dpi();
-
     let mut config_mgr = ConfigManager::load();
     let mut hotkeys = HotkeyRegistry::register(&config_mgr.config().hotkeys);
     let mut history = RestoreHistory::new();
@@ -149,5 +200,37 @@ fn dispatch_command(cmd: Command, gap: i32, history: &mut RestoreHistory, fallba
 fn refresh_config(config_mgr: &mut ConfigManager, hotkeys: &mut HotkeyRegistry) {
     if config_mgr.reload_if_changed() {
         hotkeys.rebind(&config_mgr.config().hotkeys);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_panic_names_location_and_message() {
+        let at = format_panic("boom", Some(("src/tile.rs", 42)));
+        assert_eq!(at, "panic at src/tile.rs:42: boom");
+        assert_eq!(format_panic("boom", None), "panic at <unknown location>: boom");
+    }
+
+    #[test]
+    fn panic_message_reads_str_and_string_payloads_only() {
+        let literal: Box<dyn Any + Send> = Box::new("literal");
+        let owned: Box<dyn Any + Send> = Box::new(String::from("owned"));
+        let other: Box<dyn Any + Send> = Box::new(7_u32);
+        assert_eq!(panic_message(&*literal), "literal");
+        assert_eq!(panic_message(&*owned), "owned");
+        assert_eq!(panic_message(&*other), "non-string payload");
+    }
+
+    #[test]
+    fn second_acquire_reports_already_running_until_the_first_is_dropped() {
+        let name = HSTRING::from(format!("Local\\OrthoTest-{}", std::process::id()));
+        let first = acquire_named(&name).expect("first acquire");
+        assert!(matches!(first, Startup::Primary(_)));
+        assert!(matches!(acquire_named(&name), Ok(Startup::AlreadyRunning)));
+        drop(first);
+        assert!(matches!(acquire_named(&name), Ok(Startup::Primary(_))));
     }
 }
