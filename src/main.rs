@@ -105,8 +105,92 @@ fn cli_command(arg: &OsStr) -> Option<usize> {
     arg.to_str().and_then(tray::parse_cli_arg)
 }
 
+/// Where a window command came from; decides which window it acts on.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// A global hotkey: the foreground window is the one the user is looking at.
+    Hotkey,
+    /// The tray menu or the CLI: the foreground window is the taskbar or the menu itself,
+    /// so the window that was active before is used instead.
+    Tray,
+}
+
+impl Origin {
+    /// Window to act on when the foreground window is not a valid target.
+    fn fallback_window(self) -> Option<HWND> {
+        match self {
+            Origin::Hotkey => None,
+            Origin::Tray => Tray::last_active_window(),
+        }
+    }
+}
+
+/// Everything the message loop mutates, so the handlers do not take it piecemeal.
+struct App {
+    config_mgr: ConfigManager,
+    hotkeys: HotkeyRegistry,
+    history: RestoreHistory,
+}
+
+impl App {
+    /// Handles `WM_HOTKEY`; `wparam` carries the hotkey identifier.
+    fn on_hotkey(&mut self, wparam: usize) {
+        self.refresh_config();
+        if let Ok(hotkey_id) = i32::try_from(wparam)
+            && let Some(cmd) = self.hotkeys.command_for_id(hotkey_id)
+        {
+            self.run(cmd, Origin::Hotkey);
+        }
+    }
+
+    /// Handles `WM_APP_TRAY_CMD`; `wparam` carries the command identifier.
+    fn on_tray_cmd(&mut self, wparam: usize) {
+        self.refresh_config();
+        let Some(event) = Tray::decode_event(wparam) else {
+            return;
+        };
+        match event {
+            TrayEvent::Window(cmd) => self.run(cmd, Origin::Tray),
+            TrayEvent::OpenConfig => {
+                tray::open_config_in_editor(self.config_mgr.path());
+            }
+            TrayEvent::ToggleStartup => {
+                tray::toggle_startup();
+            }
+            TrayEvent::Quit => {
+                // SAFETY: Posts `WM_QUIT` to terminate the calling thread's message loop.
+                unsafe { PostQuitMessage(0) };
+            }
+        }
+    }
+
+    /// Executes a tiling, restore, or monitor-hop command on the window `origin` selects.
+    fn run(&mut self, cmd: Command, origin: Origin) {
+        let gap = self.config_mgr.config().gap;
+        let fallback = origin.fallback_window();
+        let history = &mut self.history;
+        let res = match cmd {
+            Command::Tile(action) => win::apply_foreground(action, gap, history, fallback),
+            Command::Restore => win::restore_foreground(history, fallback),
+            Command::PrevMonitor => win::move_foreground_monitor(-1, gap, history, fallback),
+            Command::NextMonitor => win::move_foreground_monitor(1, gap, history, fallback),
+        };
+        if let Err(e) = res {
+            log::line(&format!("command {cmd:?} failed: {e}"));
+        }
+    }
+
+    /// Reloads the configuration if the file changed on disk and rebinds hotkeys to match.
+    fn refresh_config(&mut self) {
+        if self.config_mgr.reload_if_changed() {
+            self.hotkeys.rebind(&self.config_mgr.config().hotkeys);
+        }
+    }
+}
+
 fn main() -> ExitCode {
     install_panic_hook();
+
     if let Some(arg) = std::env::args_os().nth(1) {
         if let Some(cmd_id) = cli_command(&arg)
             && tray::send_ipc_command(cmd_id)
@@ -115,6 +199,7 @@ fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
+
     let _instance = match acquire_single_instance() {
         Ok(Startup::Primary(instance)) => instance,
         Ok(Startup::AlreadyRunning) => return ExitCode::SUCCESS,
@@ -123,10 +208,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
     win::init_dpi();
-    let mut config_mgr = ConfigManager::load();
-    let mut hotkeys = HotkeyRegistry::register(&config_mgr.config().hotkeys);
-    let mut history = RestoreHistory::new();
+
+    let config_mgr = ConfigManager::load();
+    let hotkeys = HotkeyRegistry::register(&config_mgr.config().hotkeys);
+    let mut app = App { config_mgr, hotkeys, history: RestoreHistory::new() };
+
     // Without the tray there is no icon, no CLI channel and no way to quit, so do not run.
     let _tray_icon = match Tray::new() {
         Ok(tray_icon) => tray_icon,
@@ -135,6 +223,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
     let mut msg = MSG::default();
     loop {
         // SAFETY: `msg` is a valid writable `MSG` on the stack, and `None` retrieves messages
@@ -147,66 +236,21 @@ fn main() -> ExitCode {
         if ret == 0 {
             break;
         }
-        if msg.message == WM_HOTKEY {
-            refresh_config(&mut config_mgr, &mut hotkeys);
-            if let Ok(hotkey_id) = i32::try_from(msg.wParam.0)
-                && let Some(cmd) = hotkeys.command_for_id(hotkey_id)
-            {
-                // Hotkeys act on the foreground window only; the fallback is for tray and CLI.
-                dispatch_command(cmd, config_mgr.config().gap, &mut history, None);
+
+        match msg.message {
+            WM_HOTKEY => app.on_hotkey(msg.wParam.0),
+            // Posted to the tray window but handled here: `tray_wnd_proc` never sees this
+            // message, so this arm must stay ahead of `DispatchMessageW`.
+            WM_APP_TRAY_CMD => app.on_tray_cmd(msg.wParam.0),
+            _ => {
+                // SAFETY: `msg` was populated by `GetMessageW` on the current thread.
+                let _ = unsafe { TranslateMessage(&raw const msg) };
+                // SAFETY: Dispatches `msg` to the target window procedure on the current thread.
+                let _ = unsafe { DispatchMessageW(&raw const msg) };
             }
-            continue;
         }
-        // Posted to the tray window but handled here: `tray_wnd_proc` never sees this message,
-        // so this branch must stay ahead of `DispatchMessageW`.
-        if msg.message == WM_APP_TRAY_CMD {
-            refresh_config(&mut config_mgr, &mut hotkeys);
-            if let Some(event) = Tray::decode_event(msg.wParam.0) {
-                match event {
-                    TrayEvent::Window(cmd) => {
-                        let target = Tray::last_active_window();
-                        dispatch_command(cmd, config_mgr.config().gap, &mut history, target);
-                    }
-                    TrayEvent::OpenConfig => {
-                        tray::open_config_in_editor(config_mgr.path());
-                    }
-                    TrayEvent::ToggleStartup => {
-                        tray::toggle_startup();
-                    }
-                    TrayEvent::Quit => {
-                        // SAFETY: Posts `WM_QUIT` to terminate the calling thread's message loop.
-                        unsafe { PostQuitMessage(0) };
-                    }
-                }
-            }
-            continue;
-        }
-        // SAFETY: `msg` was populated by `GetMessageW` on the current thread.
-        let _ = unsafe { TranslateMessage(&raw const msg) };
-        // SAFETY: Dispatches `msg` to the target window procedure on the current thread.
-        let _ = unsafe { DispatchMessageW(&raw const msg) };
     }
     ExitCode::SUCCESS
-}
-
-/// Executes a tiling, restore, or monitor-hop command on the focused (or `fallback`) window.
-fn dispatch_command(cmd: Command, gap: i32, history: &mut RestoreHistory, fallback: Option<HWND>) {
-    let res = match cmd {
-        Command::Tile(action) => win::apply_foreground(action, gap, history, fallback),
-        Command::Restore => win::restore_foreground(history, fallback),
-        Command::PrevMonitor => win::move_foreground_monitor(-1, gap, history, fallback),
-        Command::NextMonitor => win::move_foreground_monitor(1, gap, history, fallback),
-    };
-    if let Err(e) = res {
-        log::line(&format!("command {cmd:?} failed: {e}"));
-    }
-}
-
-/// Reloads the configuration if the file changed on disk and rebinds hotkeys to match.
-fn refresh_config(config_mgr: &mut ConfigManager, hotkeys: &mut HotkeyRegistry) {
-    if config_mgr.reload_if_changed() {
-        hotkeys.rebind(&config_mgr.config().hotkeys);
-    }
 }
 
 #[cfg(test)]
@@ -248,6 +292,7 @@ mod tests {
         assert_eq!(cli_command(OsStr::new("quit")), tray::parse_cli_arg("quit"));
         assert!(cli_command(OsStr::new("quit")).is_some());
         assert_eq!(cli_command(OsStr::new("nonsense")), None);
+
         // An unpaired surrogate is valid for Windows but not Unicode: `env::args()` panics on it.
         let lone_surrogate = OsString::from_wide(&[0xD800]);
         assert_eq!(lone_surrogate.to_str(), None);
