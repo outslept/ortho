@@ -19,6 +19,11 @@ winreg = "0.56.0"
 [build-dependencies]
 winresource = "0.1.34"
 
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
 [profile.release]
 strip = true
 lto = true
