@@ -107,7 +107,6 @@ fn cli_command(arg: &OsStr) -> Option<usize> {
 
 fn main() -> ExitCode {
     install_panic_hook();
-
     if let Some(arg) = std::env::args_os().nth(1) {
         if let Some(cmd_id) = cli_command(&arg)
             && tray::send_ipc_command(cmd_id)
@@ -116,7 +115,6 @@ fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
-
     let _instance = match acquire_single_instance() {
         Ok(Startup::Primary(instance)) => instance,
         Ok(Startup::AlreadyRunning) => return ExitCode::SUCCESS,
@@ -125,20 +123,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
     win::init_dpi();
-
     let mut config_mgr = ConfigManager::load();
     let mut hotkeys = HotkeyRegistry::register(&config_mgr.config().hotkeys);
     let mut history = RestoreHistory::new();
-
-    let tray = Tray::new();
-    if tray.is_none() {
-        log::line("Tray::new failed: tray icon and IPC unavailable");
-    }
-
+    // Without the tray there is no icon, no CLI channel and no way to quit, so do not run.
+    let _tray_icon = match Tray::new() {
+        Ok(tray_icon) => tray_icon,
+        Err(e) => {
+            log::line(&format!("tray unavailable, exiting: {e}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let mut msg = MSG::default();
-
     loop {
         // SAFETY: `msg` is a valid writable `MSG` on the stack, and `None` retrieves messages
         // for any window or thread message belonging to the calling thread.
@@ -150,7 +147,6 @@ fn main() -> ExitCode {
         if ret == 0 {
             break;
         }
-
         if msg.message == WM_HOTKEY {
             refresh_config(&mut config_mgr, &mut hotkeys);
             if let Ok(hotkey_id) = i32::try_from(msg.wParam.0)
@@ -161,7 +157,8 @@ fn main() -> ExitCode {
             }
             continue;
         }
-
+        // Posted to the tray window but handled here: `tray_wnd_proc` never sees this message,
+        // so this branch must stay ahead of `DispatchMessageW`.
         if msg.message == WM_APP_TRAY_CMD {
             refresh_config(&mut config_mgr, &mut hotkeys);
             if let Some(event) = Tray::decode_event(msg.wParam.0) {
@@ -184,14 +181,11 @@ fn main() -> ExitCode {
             }
             continue;
         }
-
         // SAFETY: `msg` was populated by `GetMessageW` on the current thread.
         let _ = unsafe { TranslateMessage(&raw const msg) };
         // SAFETY: Dispatches `msg` to the target window procedure on the current thread.
         let _ = unsafe { DispatchMessageW(&raw const msg) };
     }
-
-    drop(tray);
     ExitCode::SUCCESS
 }
 
@@ -254,7 +248,6 @@ mod tests {
         assert_eq!(cli_command(OsStr::new("quit")), tray::parse_cli_arg("quit"));
         assert!(cli_command(OsStr::new("quit")).is_some());
         assert_eq!(cli_command(OsStr::new("nonsense")), None);
-
         // An unpaired surrogate is valid for Windows but not Unicode: `env::args()` panics on it.
         let lone_surrogate = OsString::from_wide(&[0xD800]);
         assert_eq!(lone_surrogate.to_str(), None);

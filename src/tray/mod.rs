@@ -44,6 +44,9 @@ const TRAY_CLASS_NAME: PCWSTR = w!("OrthoTrayWindowClass");
 /// Custom window message sent by `Shell_NotifyIconW` on tray icon mouse events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 /// Custom window message posted to the main message loop when a tray or CLI command is triggered.
+///
+/// It is addressed to the tray window but consumed by the main loop before `DispatchMessageW`,
+/// so `tray_wnd_proc` never sees it. Keep that branch ahead of the dispatch call in `main`.
 pub const WM_APP_TRAY_CMD: u32 = WM_APP + 2;
 /// Tray icon identifier.
 const TRAY_ICON_ID: u32 = 1;
@@ -231,11 +234,14 @@ pub struct Tray {
 impl Tray {
     /// Initializes dark mode menu themes, creates the hidden tray window, registers the
     /// system tray icon, and starts the foreground window focus hook.
-    #[must_use]
-    pub fn new() -> Option<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the Win32 error if the module handle or the hidden host window cannot be created.
+    pub fn new() -> windows::core::Result<Self> {
         dark_mode::enable();
         // SAFETY: `GetModuleHandleW(None)` retrieves the base address of the current executable.
-        let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
+        let hmodule = unsafe { GetModuleHandleW(None) }?;
         let hinstance = HINSTANCE::from(hmodule);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
@@ -264,8 +270,7 @@ impl Tray {
                 Some(hinstance),
                 None,
             )
-        }
-        .ok()?;
+        }?;
         // Allow medium-integrity processes (`explorer.exe` and non-elevated CLI shells) to post
         // tray callbacks and IPC commands when Ortho itself is running elevated (UIPI).
         for msg in [WM_TRAY_CALLBACK, WM_APP_TRAY_CMD, taskbar_msg] {
@@ -296,7 +301,7 @@ impl Tray {
             crate::log::line("SetWinEventHook failed: foreground window tracking unavailable");
         }
         add_tray_icon(hwnd);
-        Some(Self { hwnd, hook })
+        Ok(Self { hwnd, hook })
     }
 
     /// Returns the most recently focused manageable window captured before the tray was clicked.
@@ -479,5 +484,11 @@ mod tests {
             assert_eq!(Tray::decode_event(id), Some(expected));
         }
         assert!(parse_cli_arg("unknown").is_none());
+    }
+
+    #[test]
+    fn new_returns_a_tray_that_drops_cleanly() {
+        let created = Tray::new().map(drop);
+        assert!(created.is_ok(), "{created:?}");
     }
 }
