@@ -1,5 +1,4 @@
 //! Native popup menu shown on tray icon clicks.
-
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, HMENU, IsWindow,
@@ -10,25 +9,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::startup::is_startup_enabled;
-use super::{COMMANDS, Entry, Tray, TrayEvent, WM_APP_TRAY_CMD};
-use crate::hotkey::{Command, HotkeyRegistry};
+use super::{Tray, WM_APP_TRAY_CMD};
+use crate::commands::{COMMANDS, Command, Entry, Section, TrayEvent};
+use crate::hotkey::HotkeyRegistry;
 use crate::tile::{ALMOST_PERCENT, Action};
-
-/// Menu group; groups are separated by a separator line, `Quarters` is a submenu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Section {
-    Halves,
-    Quarters,
-    Placement,
-    Monitors,
-    Settings,
-    Quit,
-}
-
-impl Section {
-    const ALL: [Self; 6] =
-        [Self::Halves, Self::Quarters, Self::Placement, Self::Monitors, Self::Settings, Self::Quit];
-}
 
 /// Builds and displays the native Win32 popup menu at the cursor position, posting any
 /// selected command ID to the main message loop via [`WM_APP_TRAY_CMD`].
@@ -39,6 +23,7 @@ pub(super) fn show(hwnd: HWND, hotkeys: &HotkeyRegistry) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+
     populate(menu, is_startup_enabled(), hotkeys);
 
     let mut pt = POINT::default();
@@ -59,6 +44,7 @@ pub(super) fn show(hwnd: HWND, hotkeys: &HotkeyRegistry) {
     let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
     // SAFETY: `DestroyMenu` frees `menu` and its attached `Quarters` submenu.
     let _ = unsafe { DestroyMenu(menu) };
+
     restore_focus(prev_fg, hwnd);
 
     if selected.0 > 0

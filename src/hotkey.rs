@@ -2,39 +2,23 @@
 //!
 //! All shortcuts are registered with `MOD_NOREPEAT` so holding down a key combination
 //! fires a single 0ms action rather than flooding the thread message queue.
-
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT,
     VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
+use crate::commands::{self, Command};
 use crate::config::HotkeysConfig;
-use crate::tile::Action;
 
 /// Maximum length in bytes of a single hotkey token (e.g. `"backspace"`).
 const MAX_TOKEN_LEN: usize = 16;
 
-/// Number of configurable hotkey commands.
-const COMMAND_COUNT: usize = 14;
-
-/// High-level window manager command triggered by a registered global hotkey.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    /// Snap or cycle the focused window using a tiling [`Action`].
-    Tile(Action),
-    /// Restore the focused window to its pre-tiled floating bounds.
-    Restore,
-    /// Move the focused window to the previous monitor.
-    PrevMonitor,
-    /// Move the focused window to the next monitor.
-    NextMonitor,
-}
-
 /// A hotkey that parsed cleanly and does not clash with an earlier one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Planned<'a> {
-    /// `RegisterHotKey` identifier: the 1-based position of the command in the table.
+    /// `RegisterHotKey` identifier: the 1-based position of the command among the window
+    /// commands of the catalog.
     id: i32,
     spec: &'a str,
     mods: HOT_KEY_MODIFIERS,
@@ -56,34 +40,15 @@ struct Plan<'a> {
     skipped: Vec<(&'a str, SkipReason)>,
 }
 
-/// Every configurable command with its specification, in identifier order.
-fn command_table(cfg: &HotkeysConfig) -> [(&str, Command); COMMAND_COUNT] {
-    [
-        (&cfg.left, Command::Tile(Action::Left)),
-        (&cfg.right, Command::Tile(Action::Right)),
-        (&cfg.top, Command::Tile(Action::Top)),
-        (&cfg.bottom, Command::Tile(Action::Bottom)),
-        (&cfg.top_left, Command::Tile(Action::TopLeft)),
-        (&cfg.top_right, Command::Tile(Action::TopRight)),
-        (&cfg.bottom_left, Command::Tile(Action::BottomLeft)),
-        (&cfg.bottom_right, Command::Tile(Action::BottomRight)),
-        (&cfg.almost, Command::Tile(Action::Almost)),
-        (&cfg.maximize, Command::Tile(Action::Maximize)),
-        (&cfg.center, Command::Tile(Action::Center)),
-        (&cfg.restore, Command::Restore),
-        (&cfg.prev_monitor, Command::PrevMonitor),
-        (&cfg.next_monitor, Command::NextMonitor),
-    ]
-}
-
 /// Decides which hotkeys of `cfg` are registered, without touching the OS.
 ///
 /// Blank and `"none"` specifications are left out silently. Invalid ones and ones that repeat
-/// an earlier combination are reported in `skipped`. Identifiers follow the table order, so a
+/// an earlier combination are reported in `skipped`. Identifiers follow the catalog order, so a
 /// command keeps its identifier whatever happens to the other commands.
 fn plan_bindings(cfg: &HotkeysConfig) -> Plan<'_> {
-    let mut plan = Plan { bindings: Vec::with_capacity(COMMAND_COUNT), skipped: Vec::new() };
-    for (id, (spec, cmd)) in (1_i32..).zip(command_table(cfg)) {
+    let mut plan = Plan { bindings: Vec::new(), skipped: Vec::new() };
+    for (id, cmd) in (1_i32..).zip(commands::window_commands()) {
+        let spec = cmd.spec(cfg);
         let trimmed = spec.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
             continue;
@@ -123,8 +88,7 @@ impl HotkeyRegistry {
     /// Registers all valid hotkey specifications in `cfg` on the calling thread.
     #[must_use]
     pub fn register(cfg: &HotkeysConfig) -> Self {
-        let mut registry =
-            Self { bindings: Vec::with_capacity(COMMAND_COUNT), active_config: None };
+        let mut registry = Self::default();
         registry.rebind(cfg);
         registry
     }
@@ -138,7 +102,6 @@ impl HotkeyRegistry {
         }
         self.unregister_all();
         self.active_config = Some(cfg.clone());
-
         let plan = plan_bindings(cfg);
         for (spec, reason) in &plan.skipped {
             match reason {
@@ -201,11 +164,9 @@ pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return None;
     }
-
     let mut mods = HOT_KEY_MODIFIERS(0);
     let mut vk: Option<u32> = None;
     let mut buf = [0_u8; MAX_TOKEN_LEN];
-
     for raw_part in trimmed.split('+') {
         let raw_token = raw_part.trim();
         if raw_token.is_empty() || raw_token.len() > MAX_TOKEN_LEN || !raw_token.is_ascii() {
@@ -215,7 +176,6 @@ pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             *dst = src.to_ascii_lowercase();
         }
         let token = std::str::from_utf8(&buf[..raw_token.len()]).ok()?;
-
         match token {
             "ctrl" | "control" => mods |= MOD_CONTROL,
             "alt" | "menu" => mods |= MOD_ALT,
@@ -229,7 +189,6 @@ pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             }
         }
     }
-
     if mods == HOT_KEY_MODIFIERS(0) {
         return None;
     }
@@ -243,7 +202,6 @@ fn parse_vk(key: &str) -> Option<u32> {
     {
         return Some(u32::from(byte.to_ascii_uppercase()));
     }
-
     let code = match key {
         "left" => u32::from(VK_LEFT.0),
         "right" => u32::from(VK_RIGHT.0),
@@ -294,6 +252,7 @@ fn display_spec(spec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tile::Action;
 
     #[test]
     fn parses_standard_and_multi_modifier_hotkeys() {
@@ -365,7 +324,6 @@ mod tests {
         ] {
             assert_eq!(parse_hotkey(bad), None, "{bad:?}");
         }
-
         // One byte over and exactly at `MAX_TOKEN_LEN`: neither names a key, and the fixed
         // buffer must never be indexed past its end.
         let overlong = format!("ctrl+{}", "a".repeat(MAX_TOKEN_LEN + 1));

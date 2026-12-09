@@ -2,6 +2,7 @@
 //! and the Win32 message loop.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+pub mod commands;
 pub mod config;
 pub mod hotkey;
 pub mod log;
@@ -23,9 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, h};
 
+use crate::commands::{Command, TrayEvent};
 use crate::config::ConfigManager;
-use crate::hotkey::{Command, HotkeyRegistry};
-use crate::tray::{Tray, TrayEvent, WM_APP_TRAY_CMD, WM_APP_TRAY_MENU};
+use crate::hotkey::HotkeyRegistry;
+use crate::tray::{Tray, WM_APP_TRAY_CMD, WM_APP_TRAY_MENU};
 use crate::win::RestoreHistory;
 
 /// Guard that holds the single-instance OS mutex for the lifetime of the process.
@@ -314,6 +316,7 @@ fn main() -> ExitCode {
             }
         }
     }
+
     ExitCode::SUCCESS
 }
 

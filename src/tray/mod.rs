@@ -4,7 +4,6 @@
 //! if `explorer.exe` restarts), registers a `Shell_NotifyIconW` tray icon, tracks the last
 //! focused manageable window via `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`, and posts
 //! selected menu or CLI actions back to the main thread message loop via [`WM_APP_TRAY_CMD`].
-
 mod dark_mode;
 mod ipc;
 mod menu;
@@ -28,18 +27,17 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, HICON, IDI_APPLICATION, LoadIconW, MSGFLT_ALLOW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_SYSTEM_FOREGROUND,
+    GetForegroundWindow, HICON, IDI_APPLICATION, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::hotkey::{Command, HotkeyRegistry};
-use crate::tile::Action;
+use crate::commands::{COMMANDS, TrayEvent};
+use crate::hotkey::HotkeyRegistry;
 use crate::win;
-use menu::Section;
 
 /// Window class name used by the hidden tray window and IPC CLI lookup.
 const TRAY_CLASS_NAME: PCWSTR = w!("OrthoTrayWindowClass");
@@ -73,122 +71,6 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 /// Handle of the most recently focused manageable user window (`HWND` stored as `isize`).
 /// Written and read on the main UI thread via `WINEVENT_OUTOFCONTEXT` (`Relaxed` is sufficient).
 static LAST_ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
-
-/// High-level action selected from the system tray popup menu or IPC CLI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayEvent {
-    /// Execute a window manager command on the active (or last active) window.
-    Window(Command),
-    /// Open `%APPDATA%\ortho\config.json` in the user's default editor.
-    OpenConfig,
-    /// Toggle `"Launch at Login"` in `HKCU\...\Run`.
-    ToggleStartup,
-    /// Exit the application cleanly.
-    Quit,
-}
-
-/// One row of the command catalog shared by the popup menu, the IPC wire format, and the CLI.
-struct Entry {
-    /// Identifier carried in `wParam` of [`WM_APP_TRAY_CMD`]; keep stable across versions.
-    id: usize,
-    event: TrayEvent,
-    /// Lowercase CLI spellings accepted by [`parse_cli_arg`].
-    aliases: &'static [&'static str],
-    section: Section,
-    /// Popup menu text; the shortcut and other suffixes are added when the menu is built.
-    label: &'static str,
-}
-
-impl Entry {
-    const fn new(
-        id: usize,
-        event: TrayEvent,
-        aliases: &'static [&'static str],
-        section: Section,
-        label: &'static str,
-    ) -> Self {
-        Self { id, event, aliases, section, label }
-    }
-}
-
-const fn tile(action: Action) -> TrayEvent {
-    TrayEvent::Window(Command::Tile(action))
-}
-
-/// Every command reachable from the tray menu or the CLI, in menu order.
-const COMMANDS: &[Entry] = &[
-    Entry::new(101, tile(Action::Left), &["left", "l"], Section::Halves, "Left Half"),
-    Entry::new(102, tile(Action::Right), &["right", "r"], Section::Halves, "Right Half"),
-    Entry::new(103, tile(Action::Top), &["top", "up", "u"], Section::Halves, "Top Half"),
-    Entry::new(104, tile(Action::Bottom), &["bottom", "down", "d"], Section::Halves, "Bottom Half"),
-    Entry::new(
-        105,
-        tile(Action::TopLeft),
-        &["top-left", "topleft", "tl"],
-        Section::Quarters,
-        "Top Left",
-    ),
-    Entry::new(
-        106,
-        tile(Action::TopRight),
-        &["top-right", "topright", "tr"],
-        Section::Quarters,
-        "Top Right",
-    ),
-    Entry::new(
-        107,
-        tile(Action::BottomLeft),
-        &["bottom-left", "bottomleft", "bl"],
-        Section::Quarters,
-        "Bottom Left",
-    ),
-    Entry::new(
-        108,
-        tile(Action::BottomRight),
-        &["bottom-right", "bottomright", "br"],
-        Section::Quarters,
-        "Bottom Right",
-    ),
-    Entry::new(109, tile(Action::Almost), &["almost", "a"], Section::Placement, "Almost Maximize"),
-    Entry::new(
-        110,
-        tile(Action::Maximize),
-        &["maximize", "max", "m"],
-        Section::Placement,
-        "Maximize",
-    ),
-    Entry::new(111, tile(Action::Center), &["center", "c"], Section::Placement, "Center"),
-    Entry::new(
-        112,
-        TrayEvent::Window(Command::Restore),
-        &["restore", "back"],
-        Section::Placement,
-        "Restore",
-    ),
-    Entry::new(
-        113,
-        TrayEvent::Window(Command::NextMonitor),
-        &["next-monitor", "next", "nm"],
-        Section::Monitors,
-        "Next Monitor",
-    ),
-    Entry::new(
-        114,
-        TrayEvent::Window(Command::PrevMonitor),
-        &["prev-monitor", "prev", "pm"],
-        Section::Monitors,
-        "Previous Monitor",
-    ),
-    Entry::new(201, TrayEvent::OpenConfig, &["config", "cfg"], Section::Settings, "Open Config..."),
-    Entry::new(
-        202,
-        TrayEvent::ToggleStartup,
-        &["startup", "autostart"],
-        Section::Settings,
-        "Launch at Login",
-    ),
-    Entry::new(299, TrayEvent::Quit, &["quit", "exit", "stop", "q"], Section::Quit, "Quit Ortho"),
-];
 
 /// RAII guard for the system tray icon, hidden host window, and focus-tracking hook.
 pub struct Tray {
@@ -241,14 +123,10 @@ impl Tray {
             )
         }?;
 
-        // Allow medium-integrity processes (`explorer.exe` and non-elevated CLI shells) to post
-        // tray callbacks and IPC commands when Ortho itself is running elevated (UIPI).
-        for msg in [WM_TRAY_CALLBACK, WM_APP_TRAY_CMD, taskbar_msg] {
-            if msg != 0 {
-                // SAFETY: `hwnd` is a valid window owned by the current process.
-                let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None) };
-            }
-        }
+        // An elevated Ortho must still hear `explorer.exe` and non-elevated CLI shells (UIPI);
+        // a non-elevated one shares their integrity level and opens nothing. The menu request
+        // is posted by this process to itself and needs no entry.
+        ipc::open_to_lower_integrity(hwnd, &[WM_TRAY_CALLBACK, WM_APP_TRAY_CMD, taskbar_msg]);
 
         // SAFETY: `GetForegroundWindow` takes no arguments; returns the foreground window handle.
         let initial_fg = unsafe { GetForegroundWindow() };
@@ -481,6 +359,8 @@ fn load_app_icon() -> HICON {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::Command;
+    use crate::tile::Action;
 
     #[test]
     fn cli_subcommands_map_to_valid_tray_events() {
