@@ -6,29 +6,29 @@ use std::path::PathBuf;
 
 // Icon width and height in pixels.
 const ICON_DIM: u8 = 32;
-
 // Bits per pixel of the BGRA image.
 const BIT_COUNT: u16 = 32;
 const ICONDIR_LEN: u32 = 6;
 const ICONDIRENTRY_LEN: u32 = 16;
 const BITMAPINFOHEADER_LEN: u32 = 40;
+// Id of the icon resource in the executable. `src/tray/mod.rs` includes it from the
+// generated `icon_id.rs`, so the resource and the code that loads it cannot disagree.
+const ICON_RESOURCE_ID: &str = "1";
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
-
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
     let ico_path = out_dir.join("ortho.ico");
     fs::write(&ico_path, build_ortho_ico())?;
-
+    let id_source = format!("const APP_ICON_RESOURCE_ID: usize = {ICON_RESOURCE_ID};\n");
+    fs::write(out_dir.join("icon_id.rs"), id_source)?;
     let ico_str = ico_path.to_str().ok_or("non-UTF8 OUT_DIR path")?;
-
     let mut res = winresource::WindowsResource::new();
-    res.set_icon_with_id(ico_str, "1");
+    res.set_icon_with_id(ico_str, ICON_RESOURCE_ID);
     res.set("ProductName", "Ortho");
     res.set("FileDescription", "Ortho - Fast Rectangle-style Window Manager");
     res.set("LegalCopyright", "MIT License");
     res.compile()?;
-
     Ok(())
 }
 
@@ -75,9 +75,11 @@ fn build_ortho_ico() -> Vec<u8> {
     }
     buf
 }
+
 fn in_rect(x: u8, y: u8, x_range: RangeInclusive<u8>, y_range: RangeInclusive<u8>) -> bool {
     x_range.contains(&x) && y_range.contains(&y)
 }
+
 // Computes the BGRA color for pixel `(x, y)` (top-down coordinates `0..32`).
 fn pixel_bgra(x: u8, y: u8) -> [u8; 4] {
     if !in_rect(x, y, 2..=29, 2..=29) {

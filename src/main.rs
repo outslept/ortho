@@ -1,5 +1,6 @@
 //! Ortho (`orthowm`) binary entrypoint: CLI IPC client, single-instance guard
 //! and the Win32 message loop.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod commands;
@@ -141,6 +142,9 @@ fn console_print(text: &str) {
     }
 }
 
+/// Exit code of a command line that names no command.
+const EXIT_UNKNOWN_COMMAND: u8 = 2;
+
 /// Runs the command-line client for `arg` and returns the process exit code:
 /// `0` done, `1` no running instance was reached, `2` unknown command.
 fn run_cli(arg: &OsStr) -> ExitCode {
@@ -161,7 +165,7 @@ fn run_cli(arg: &OsStr) -> ExitCode {
         }
         CliRequest::Unknown => {
             console_print(&format!("orthowm: unknown command\n\n{}", tray::cli_usage()));
-            ExitCode::from(2)
+            ExitCode::from(EXIT_UNKNOWN_COMMAND)
         }
     }
 }
@@ -259,11 +263,9 @@ impl App {
 
 fn main() -> ExitCode {
     install_panic_hook();
-
     if let Some(arg) = std::env::args_os().nth(1) {
         return run_cli(&arg);
     }
-
     let _instance = match acquire_single_instance() {
         Ok(Startup::Primary(instance)) => instance,
         Ok(Startup::AlreadyRunning) => return ExitCode::SUCCESS,
@@ -272,13 +274,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
     win::init_dpi();
-
     let config_mgr = ConfigManager::load();
     let hotkeys = HotkeyRegistry::register(&config_mgr.config().hotkeys);
     let mut app = App { config_mgr, hotkeys, history: RestoreHistory::new() };
-
     // Without the tray there is no icon, no CLI channel and no way to quit, so do not run.
     let _tray_icon = match Tray::new() {
         Ok(tray_icon) => tray_icon,
@@ -287,7 +286,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
     let mut msg = MSG::default();
     loop {
         // SAFETY: `msg` is a valid writable `MSG` on the stack, and `None` retrieves messages
@@ -300,7 +298,6 @@ fn main() -> ExitCode {
         if ret == 0 {
             break;
         }
-
         match msg.message {
             WM_HOTKEY => app.on_hotkey(msg.wParam.0),
             // The two tray messages are posted to the tray window but handled here:
@@ -316,7 +313,6 @@ fn main() -> ExitCode {
             }
         }
     }
-
     ExitCode::SUCCESS
 }
 
@@ -359,7 +355,6 @@ mod tests {
         assert_eq!(cli_command(OsStr::new("quit")), tray::parse_cli_arg("quit"));
         assert!(cli_command(OsStr::new("quit")).is_some());
         assert_eq!(cli_command(OsStr::new("nonsense")), None);
-
         // An unpaired surrogate is valid for Windows but not Unicode: `env::args()` panics on it.
         let lone_surrogate = OsString::from_wide(&[0xD800]);
         assert_eq!(lone_surrogate.to_str(), None);

@@ -35,10 +35,13 @@ use crate::tile::{self, Action, Rect};
 const DEFAULT_DPI: u32 = 96;
 
 /// Half of [`DEFAULT_DPI`], added before integer division for nearest-integer DPI rounding.
-const HALF_DEFAULT_DPI: i32 = 48;
+const HALF_DEFAULT_DPI: i32 = DEFAULT_DPI.cast_signed() / 2;
 
 /// Number of windows tracked by [`RestoreHistory`].
 const HISTORY_CAP: usize = 16;
+
+/// Pixels of screen edge left uncovered so an auto-hide taskbar still sees the mouse.
+const AUTOHIDE_MARGIN: i32 = 1;
 
 /// Identity of a top-level window: its non-null `HWND` value plus the thread and process
 /// that own it.
@@ -310,22 +313,18 @@ pub fn is_manageable_hwnd(hwnd: HWND) -> bool {
     {
         return false;
     }
-
     // SAFETY: `hwnd` was verified to be a valid window via `IsWindow`.
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) }.cast_unsigned();
     // SAFETY: `hwnd` was verified to be a valid window via `IsWindow`.
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) }.cast_unsigned();
-
     let disabled = (style & (WS_DISABLED.0 as usize)) != 0;
     let resizable = (style & (WS_THICKFRAME.0 as usize)) != 0;
     let has_caption = (style & (WS_CAPTION.0 as usize)) == (WS_CAPTION.0 as usize);
     let tool_window = (ex_style & (WS_EX_TOOLWINDOW.0 as usize)) != 0;
     let no_activate = (ex_style & (WS_EX_NOACTIVATE.0 as usize)) != 0;
-
     if disabled || !resizable || tool_window || no_activate {
         return false;
     }
-
     // Do not disturb borderless fullscreen games or media players covering the display.
     if !has_caption {
         // SAFETY: `MonitorFromWindow` accepts any valid `HWND`.
@@ -337,7 +336,6 @@ pub fn is_manageable_hwnd(hwnd: HWND) -> bool {
             return false;
         }
     }
-
     true
 }
 
@@ -408,26 +406,21 @@ pub fn apply_foreground(
     let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
-
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let work_area = monitor_work_rect(monitor)?;
     let physical_gap = scale_gap(monitor, logical_gap);
-
     // SAFETY: `hwnd` is a valid window handle.
     let was_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     let _no_anim = was_zoomed.then(|| DwmTransitionGuard::suppress(hwnd));
-
     if was_zoomed {
         unmaximize_and_sync_frame(hwnd);
     }
-
     let current = visible_rect(hwnd)?;
     let snapped = tile::is_snapped(work_area, current, physical_gap);
     if history.should_record(key, current, was_zoomed, snapped) {
         history.record(key, current);
     }
-
     let target = tile_target(action, work_area, current, was_zoomed, physical_gap);
     set_visible_rect(hwnd, target)?;
     history.set_last_target(key, target);
@@ -459,15 +452,12 @@ pub fn restore_foreground(
     let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
-
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let work_area = monitor_work_rect(monitor)?;
-
     // SAFETY: `hwnd` is a valid window handle.
     let was_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     let _no_anim = was_zoomed.then(|| DwmTransitionGuard::suppress(hwnd));
-
     if let Some(saved) = history.take(key) {
         if was_zoomed {
             unmaximize_and_sync_frame(hwnd);
@@ -482,7 +472,6 @@ pub fn restore_foreground(
         set_visible_rect(hwnd, target)?;
         return Ok(true);
     }
-
     if was_zoomed {
         unmaximize_and_sync_frame(hwnd);
         return Ok(true);
@@ -509,50 +498,40 @@ pub fn move_foreground_monitor(
     let Some((hwnd, key)) = resolve_target(fallback) else {
         return Ok(false);
     };
-
     let monitors = enumerate_monitors();
     if monitors.len() <= 1 {
         return Ok(false);
     }
-
     // SAFETY: `hwnd` is a valid window handle resolved by `resolve_target`.
     let src_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let src_work = monitor_work_rect(src_mon)?;
-
     let Some(src_idx) = monitors.iter().position(|&(m, _)| m == src_mon) else {
         return Ok(false);
     };
-
     let len = monitors.len().cast_signed();
     let dst_idx = (src_idx.cast_signed() + step).rem_euclid(len).cast_unsigned();
     let Some(&(dst_mon, dst_work)) = monitors.get(dst_idx) else {
         return Ok(false);
     };
-
     let src_gap = scale_gap(src_mon, logical_gap);
     let dst_gap = scale_gap(dst_mon, logical_gap);
-
     // SAFETY: `hwnd` is a valid window handle.
     let was_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     let _no_anim = was_zoomed.then(|| DwmTransitionGuard::suppress(hwnd));
-
     if was_zoomed {
         unmaximize_and_sync_frame(hwnd);
     }
-
     let current = visible_rect(hwnd)?;
     let snapped = tile::is_snapped(src_work, current, src_gap);
     if history.should_record(key, current, was_zoomed, snapped) {
         history.record(key, current);
     }
     let target = hop_target(current, was_zoomed, src_work, src_gap, dst_work, dst_gap);
-
     if monitor_dpi(src_mon) != monitor_dpi(dst_mon) {
         // Pass 1: move window onto the destination monitor so Windows sends WM_DPICHANGED
         // and updates the window's DWM invisible border metrics immediately.
         set_visible_rect(hwnd, target)?;
     }
-
     // Pass 2: apply final placement using the destination monitor's frame delta.
     set_visible_rect(hwnd, target)?;
     history.set_last_target(key, target);
@@ -663,7 +642,8 @@ fn monitor_work_rect(monitor: HMONITOR) -> Result<Rect, WinError> {
     Ok(if work == full { adjust_for_autohide(work, info.rcMonitor) } else { work })
 }
 
-/// Shrinks `work` by 1px on edges where an auto-hide taskbar is registered on `monitor_rect`.
+/// Shrinks `work` by [`AUTOHIDE_MARGIN`] on edges where an auto-hide taskbar is registered on
+/// `monitor_rect`.
 ///
 /// Windows requires at least 1px of uncovered screen edge for an auto-hide taskbar to receive
 /// mouse hover events when a window is tiled flush to the work area.
@@ -678,20 +658,19 @@ fn adjust_for_autohide(mut work: Rect, monitor_rect: RECT) -> Rect {
         // SAFETY: `data.cbSize` is initialized to `size_of::<APPBARDATA>()`.
         unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &raw mut data) != 0 }
     };
-
     if has_autohide(ABE_LEFT) {
-        work.x += 1;
-        work.width = (work.width - 1).max(1);
+        work.x += AUTOHIDE_MARGIN;
+        work.width = (work.width - AUTOHIDE_MARGIN).max(1);
     }
     if has_autohide(ABE_TOP) {
-        work.y += 1;
-        work.height = (work.height - 1).max(1);
+        work.y += AUTOHIDE_MARGIN;
+        work.height = (work.height - AUTOHIDE_MARGIN).max(1);
     }
     if has_autohide(ABE_RIGHT) {
-        work.width = (work.width - 1).max(1);
+        work.width = (work.width - AUTOHIDE_MARGIN).max(1);
     }
     if has_autohide(ABE_BOTTOM) {
-        work.height = (work.height - 1).max(1);
+        work.height = (work.height - AUTOHIDE_MARGIN).max(1);
     }
     work
 }
@@ -708,25 +687,21 @@ fn visible_rect(hwnd: HWND) -> Result<Rect, WinError> {
 fn set_visible_rect(hwnd: HWND, target: Rect) -> Result<(), WinError> {
     let raw = raw_window_rect(hwnd)?;
     let vis = dwm_frame_rect(hwnd).unwrap_or(raw);
-
     // Compensate for the invisible Win10/Win11 resize border overhang.
     let pad_left = vis.x - raw.x;
     let pad_top = vis.y - raw.y;
     let pad_width = raw.width - vis.width;
     let pad_height = raw.height - vis.height;
-
     let x = target.x - pad_left;
     let y = target.y - pad_top;
     let width = target.width + pad_width;
     let height = target.height + pad_height;
-
     let mut flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
     // SAFETY: `IsHungAppWindow` safely checks whether the thread of `hwnd` has stopped
     // processing messages.
     if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
         flags |= SWP_ASYNCWINDOWPOS;
     }
-
     // SAFETY: `hwnd` is a valid window handle and `None` is passed for `hWndInsertAfter`
     // because `SWP_NOZORDER` is set.
     unsafe { SetWindowPos(hwnd, None, x, y, width, height, flags) }.map_err(WinError::SetPos)
@@ -786,9 +761,7 @@ mod tests {
         let rect = Rect { x: 10, y: 20, width: 500, height: 400 };
         let old = WindowId::new(7, 100, 10).expect("non-zero handle");
         let recycled = WindowId::new(7, 200, 20).expect("non-zero handle");
-
         hist.record(old, rect);
-
         assert_ne!(old, recycled);
         assert!(!hist.has_entry(recycled));
         assert_eq!(hist.take(recycled), None);
@@ -801,11 +774,9 @@ mod tests {
         let r1 = Rect { x: 100, y: 120, width: 800, height: 600 };
         let r2 = Rect { x: 200, y: 220, width: 900, height: 700 };
         let target = Rect { x: 510, y: 215, width: 900, height: 700 };
-
         hist.record(id(42), r1);
         hist.record(id(42), r2); // In-place update for same HWND key
         hist.set_last_target(id(42), target);
-
         assert!(hist.has_entry(id(42)));
         assert!(hist.is_tracked_at(id(42), target));
         assert_eq!(hist.take(id(42)), Some(r2));
@@ -821,13 +792,11 @@ mod tests {
             let r = Rect { x: i as i32, y: 0, width: 500, height: 400 };
             hist.record(id(i), r);
         }
-
         // Free slot 5 and insert key 99: key 1 must NOT be evicted because slot 5 is empty.
         assert!(hist.take(id(5)).is_some());
         hist.record(id(99), Rect { x: 99, y: 0, width: 500, height: 400 });
         assert!(hist.has_entry(id(1)));
         assert!(hist.has_entry(id(99)));
-
         // Now all 16 slots are full; inserting key 100 evicts slot 1.
         hist.record(id(100), Rect { x: 100, y: 0, width: 500, height: 400 });
         assert_eq!(hist.take(id(1)), None);
@@ -839,7 +808,6 @@ mod tests {
         let left = Rect { x: 0, y: 0, width: 1920, height: 1080 };
         let right = Rect { x: 1920, y: 0, width: 1920, height: 1080 };
         let saved = Rect { x: 100, y: 100, width: 960, height: 900 };
-
         // The window was moved to the right monitor after it was saved on the left one.
         assert_eq!(restore_placement(saved, &[left, right], right), (saved, true));
         // Still on the monitor it was saved on: nothing special happens.
@@ -856,11 +824,9 @@ mod tests {
         for key in 1..=16_isize {
             hist.record(id(key), rect);
         }
-
         // Free the slot holding key 1, then reuse it for key 99.
         assert!(hist.take(id(1)).is_some());
         hist.record(id(99), rect);
-
         // The history is full again: key 100 must evict key 2, the oldest, not key 99.
         hist.record(id(100), rect);
         assert!(!hist.has_entry(id(2)));
@@ -881,13 +847,11 @@ mod tests {
         let tiled = Rect { x: 8, y: 8, width: 952, height: 1064 };
         hist.record(id(1), floating);
         hist.set_last_target(id(1), tiled);
-
         // Normal window: skip when Ortho put it there or it sits on a tile; save otherwise.
         assert!(!hist.should_record(id(1), tiled, false, false));
         assert!(!hist.should_record(id(1), floating, false, true));
         assert!(hist.should_record(id(1), floating, false, false));
         assert!(hist.should_record(id(2), floating, false, false));
-
         // Just un-maximized: save only when there is no entry yet.
         assert!(!hist.should_record(id(1), floating, true, false));
         assert!(hist.should_record(id(2), floating, true, false));
@@ -900,7 +864,6 @@ mod tests {
         let gap = 8;
         let first = tile::apply(Action::Left, work, floating, gap);
         let second = tile::apply(Action::Left, work, first, gap);
-
         // A normal window already on the first step advances to the second.
         assert_eq!(tile_target(Action::Left, work, first, false, gap), second);
         // A just un-maximized window starts at the first step whatever its bounds are.
@@ -917,11 +880,9 @@ mod tests {
         let dst = Rect { x: 1920, y: 0, width: 2560, height: 1440 };
         let floating = Rect { x: 140, y: 120, width: 900, height: 650 };
         let gap = 8;
-
         let left_src = tile::apply(Action::Left, src, floating, gap);
         let left_dst = tile::apply(Action::Left, dst, floating, gap);
         assert_eq!(hop_target(left_src, false, src, gap, dst, gap), left_dst);
-
         let padded = Rect { x: 1928, y: 8, width: 2544, height: 1424 };
         assert_eq!(hop_target(floating, true, src, gap, dst, gap), padded);
     }

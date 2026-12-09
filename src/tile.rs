@@ -10,6 +10,9 @@ const SNAP_COUNT: usize = 20;
 /// Percentage of screen width and height covered by [`Action::Almost`].
 pub const ALMOST_PERCENT: i32 = 85;
 
+/// Denominator of a percentage.
+const PERCENT: i32 = 100;
+
 /// Number of steps in the press cycle of [`Action::Left`] and its siblings.
 const CYCLE_LEN: usize = 3;
 
@@ -354,8 +357,8 @@ fn center_third(inner: Rect, gap: i32) -> Rect {
 
 /// Computes a centered rectangle covering [`ALMOST_PERCENT`]% of the screen's width and height.
 fn almost_maximize(screen: Rect, inner: Rect) -> Rect {
-    let w = ((screen.width * ALMOST_PERCENT) / 100).clamp(1, inner.width);
-    let h = ((screen.height * ALMOST_PERCENT) / 100).clamp(1, inner.height);
+    let w = ((screen.width * ALMOST_PERCENT) / PERCENT).clamp(1, inner.width);
+    let h = ((screen.height * ALMOST_PERCENT) / PERCENT).clamp(1, inner.height);
     Rect {
         x: screen.x + (screen.width - w) / 2,
         y: screen.y + (screen.height - h) / 2,
@@ -395,7 +398,6 @@ mod tests {
         assert_eq!(l1, l4);
         assert!(l2.width > l1.width);
         assert!(l3.width < l1.width);
-
         // Opposing 2/3 left and 1/3 right must have exact `gap` between them
         let r1 = apply(Action::Right, SCREEN_1080P, FLOATING, gap);
         let r2 = apply(Action::Right, SCREEN_1080P, r1, gap);
@@ -414,7 +416,6 @@ mod tests {
         let b1 = apply(Action::Bottom, odd_screen, FLOATING, gap);
         let b2 = apply(Action::Bottom, odd_screen, b1, gap);
         let b3 = apply(Action::Bottom, odd_screen, b2, gap);
-
         // Top 1/2 + Bottom 1/2
         assert_eq!(t1.y + t1.height + gap, b1.y);
         assert_eq!(b1.y + b1.height + gap, odd_screen.height);
@@ -432,14 +433,12 @@ mod tests {
         let tr = apply(Action::TopRight, SCREEN_1080P, FLOATING, gap);
         let bl = apply(Action::BottomLeft, SCREEN_1080P, FLOATING, gap);
         let br = apply(Action::BottomRight, SCREEN_1080P, FLOATING, gap);
-
         assert_eq!(tl.x, gap);
         assert_eq!(tl.y, gap);
         assert_eq!(tl.x + tl.width + gap, tr.x);
         assert_eq!(tl.y + tl.height + gap, bl.y);
         assert_eq!(br.x, tr.x);
         assert_eq!(br.y, bl.y);
-
         let almost = apply(Action::Almost, SCREEN_1080P, FLOATING, gap);
         assert_eq!(almost.width, (1920 * ALMOST_PERCENT) / 100);
         assert_eq!(almost.height, (1080 * ALMOST_PERCENT) / 100);
@@ -454,10 +453,8 @@ mod tests {
                 Rect { x: gap, y: gap, width: 1920 - gap * 2, height: 1080 - gap * 2 };
             let max_padded = apply(Action::Maximize, SCREEN_1080P, FLOATING, gap);
             assert_eq!(max_padded, expected_padded);
-
             let max_full = apply(Action::Maximize, SCREEN_1080P, max_padded, gap);
             assert_eq!(max_full, SCREEN_1080P);
-
             let max_again = apply(Action::Maximize, SCREEN_1080P, max_full, gap);
             assert_eq!(max_again, expected_padded);
         }
@@ -469,7 +466,6 @@ mod tests {
         let c1 = apply(Action::Center, SCREEN_1080P, FLOATING, gap);
         assert_eq!(c1.width, FLOATING.width);
         assert_eq!(c1.height, FLOATING.height);
-
         // Pressing Center again when already centered snaps to the middle 1/3 column
         let c2 = apply(Action::Center, SCREEN_1080P, c1, gap);
         let left_third = h_frac(inset(SCREEN_1080P, gap), gap, HSide::Left, 1, 3);
@@ -485,16 +481,13 @@ mod tests {
         let dst = Rect { x: -3840, y: 0, width: 3840, height: 2160 };
         let src_gap = 8;
         let dst_gap = 12;
-
         // Window snapped to Left 2/3 on 1080p monitor maps to exact Left 2/3 on 4K monitor
         let l1 = apply(Action::Left, src, FLOATING, src_gap);
         let l2_src = apply(Action::Left, src, l1, src_gap);
         let remapped = remap_to_screen(l2_src, src, src_gap, dst, dst_gap);
-
         let dst_l1 = apply(Action::Left, dst, FLOATING, dst_gap);
         let expected_dst_l2 = apply(Action::Left, dst, dst_l1, dst_gap);
         assert_eq!(remapped, expected_dst_l2);
-
         // Floating window scales proportionally (including negative monitor coordinates)
         let scaled = remap_to_screen(FLOATING, src, src_gap, dst, dst_gap);
         assert_eq!(scaled, Rect { x: -3840 + 280, y: 240, width: 1800, height: 1300 });
@@ -521,15 +514,12 @@ mod tests {
     fn best_overlap_area_picks_monitor_containing_most_of_rect() {
         let left = SCREEN_1080P;
         let right = Rect { x: 1920, y: 0, width: 1920, height: 1080 };
-
         // 1700..2200: 220 px on the left monitor, 280 px on the right one.
         let straddling = Rect { x: 1700, y: 100, width: 500, height: 400 };
         assert_eq!(best_overlap_area(straddling, &[left, right]), Some(right));
-
         // 1500..2000: 420 px on the left monitor, 80 px on the right one.
         let mostly_left = Rect { x: 1500, ..straddling };
         assert_eq!(best_overlap_area(mostly_left, &[left, right]), Some(left));
-
         // Outside every monitor, merely touching an edge, and no candidates at all.
         let far = Rect { x: 9000, y: 0, width: 100, height: 100 };
         let touching = Rect { x: 1920, y: 0, width: 10, height: 10 };
