@@ -7,6 +7,9 @@
 //! If the user saves malformed JSON, the error is logged, the stamp is not advanced, and the
 //! last known-good [`Config`] remains active.
 //!
+//! Keys that [`Config`] does not know, such as a misspelled hotkey name, are ignored but
+//! logged once each time the file changes.
+//!
 //! When `APPDATA` is not set there is no file at all: the defaults stay active, nothing is
 //! written and nothing is reloaded.
 
@@ -18,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Minimum allowed logical gap in pixels (`0` enables edge-to-edge tiling).
 const MIN_GAP: i32 = 0;
@@ -209,9 +213,8 @@ impl ConfigManager {
         if self.last_stamp == Some(stamp) {
             return false;
         }
-
-        let new_config = match read_and_parse(path) {
-            Ok(config) => config,
+        let (new_config, unknown) = match read_and_parse(path) {
+            Ok(loaded) => loaded,
             Err(e) => {
                 // Do NOT advance `last_stamp`: a later fix with the same mtime/size must
                 // still reload. Report each bad stamp once so hotkey presses do not flood
@@ -223,9 +226,12 @@ impl ConfigManager {
                 return false;
             }
         };
-
         self.last_stamp = Some(stamp);
         self.reported_stamp = None;
+        if !unknown.is_empty() {
+            let keys = unknown.join(", ");
+            crate::log::line(&format!("config.json: ignoring unknown keys: {keys}"));
+        }
         if new_config == self.config {
             return false;
         }
@@ -267,10 +273,41 @@ fn write_default_config(path: &Path) {
 }
 
 /// Reads and deserializes [`Config`] from `path`, clamping `gap` to valid bounds.
-fn read_and_parse(path: &Path) -> Result<Config, ConfigError> {
+///
+/// Also returns the keys of the file that [`Config`] does not know.
+fn read_and_parse(path: &Path) -> Result<(Config, Vec<String>), ConfigError> {
     let raw = fs::read_to_string(path).map_err(ConfigError::Read)?;
     let parsed: Config = serde_json::from_str(&raw).map_err(ConfigError::Parse)?;
-    Ok(parsed.sanitized())
+    Ok((parsed.sanitized(), unknown_in(&raw)))
+}
+
+/// Lists the keys of the JSON text `raw` that the default [`Config`] has no counterpart for.
+///
+/// The known keys come from serializing the defaults, so the list of fields is not repeated.
+fn unknown_in(raw: &str) -> Vec<String> {
+    let (Ok(actual), Ok(known)) =
+        (serde_json::from_str::<Value>(raw), serde_json::to_value(Config::default()))
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    collect_unknown(&actual, &known, "", &mut found);
+    found.sort_unstable();
+    found
+}
+
+/// Appends the dotted path of every key of `actual` that `known` lacks to `found`.
+fn collect_unknown(actual: &Value, known: &Value, prefix: &str, found: &mut Vec<String>) {
+    let (Value::Object(actual), Value::Object(known)) = (actual, known) else {
+        return;
+    };
+    for (key, value) in actual {
+        let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+        match known.get(key) {
+            Some(known_value) => collect_unknown(value, known_value, &path, found),
+            None => found.push(path),
+        }
+    }
 }
 
 /// Returns `(mtime, size)` so timestamp-preserving or same-second edits are noticed.
@@ -305,7 +342,6 @@ mod tests {
     fn reload_if_changed_recovers_after_bad_json_even_with_identical_stamp() {
         let path = env::temp_dir().join(format!("ortho_test_cfg_{}.json", std::process::id()));
         let _ = fs::remove_file(&path);
-
         let mut mgr = ConfigManager::load_from(path.clone());
         assert_eq!(mgr.config().gap, DEFAULT_GAP);
         assert!(!mgr.reload_if_changed());
@@ -333,7 +369,6 @@ mod tests {
         }
         assert!(mgr.reload_if_changed());
         assert_eq!(mgr.config().gap, 32);
-
         let _ = fs::remove_file(&path);
     }
 
@@ -344,7 +379,6 @@ mod tests {
         let bad_payload = r#"{ "gap": xx }"#;
         let fixed_payload = r#"{ "gap": 32 }"#;
         assert_eq!(bad_payload.len(), fixed_payload.len());
-
         // The file is already malformed when the manager starts.
         fs::write(&path, bad_payload).unwrap();
         let bad_mtime = fs::metadata(&path).unwrap().modified().unwrap();
@@ -359,7 +393,6 @@ mod tests {
         drop(file);
         assert!(mgr.reload_if_changed());
         assert_eq!(mgr.config().gap, 32);
-
         let _ = fs::remove_file(&path);
     }
 
@@ -367,7 +400,6 @@ mod tests {
     fn config_path_needs_a_non_empty_appdata() {
         assert_eq!(config_path_in(None), None);
         assert_eq!(config_path_in(Some(OsString::new())), None);
-
         let appdata = "C:\\Users\\someone\\AppData\\Roaming";
         let expected = PathBuf::from(appdata).join("ortho").join("config.json");
         assert_eq!(config_path_in(Some(OsString::from(appdata))), Some(expected));
@@ -379,5 +411,20 @@ mod tests {
         assert_eq!(mgr.path(), None);
         assert_eq!(mgr.config(), &Config::default());
         assert!(!mgr.reload_if_changed());
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_by_dotted_path() {
+        let raw = r#"{ "gap": 4, "gapp": 1, "extra": { "x": 1 },
+                      "hotkeys": { "left": "a", "lefft": "b" } }"#;
+        assert_eq!(unknown_in(raw), ["extra", "gapp", "hotkeys.lefft"]);
+    }
+
+    #[test]
+    fn default_config_and_malformed_text_have_no_unknown_keys() {
+        let defaults = serde_json::to_string(&Config::default()).unwrap();
+        assert!(unknown_in(&defaults).is_empty());
+        assert!(unknown_in("{ \"gap\": xx }").is_empty());
+        assert!(unknown_in("[1, 2]").is_empty());
     }
 }
