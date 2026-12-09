@@ -255,9 +255,9 @@ impl std::error::Error for WinError {
 pub fn init_dpi() {
     // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a valid system constant
     // and calling `SetProcessDpiAwarenessContext` at startup before window creation is sound.
-    if let Err(e) =
-        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
-    {
+    let result =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if let Err(e) = result {
         // SAFETY: Fallback for older builds where Per-Monitor V2 context is unavailable.
         if !unsafe { SetProcessDPIAware() }.as_bool() {
             crate::log::line(&format!("init_dpi fallback failed after: {e}"));
@@ -281,14 +281,31 @@ fn is_cloaked(hwnd: HWND) -> bool {
     queried.is_ok() && cloaked != 0
 }
 
+/// Returns `true` if `hwnd` names a live window.
+fn is_live_window(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` accepts any handle value and only reports whether it is a live window.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// Returns `true` if `hwnd` is visible (has `WS_VISIBLE` and visible ancestors).
+fn is_visible_window(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindowVisible` accepts any handle value and only reads the window state.
+    unsafe { IsWindowVisible(hwnd) }.as_bool()
+}
+
+/// Returns `true` if `hwnd` is minimized.
+fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: `IsIconic` accepts any handle value and only reads the window state.
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
 /// Returns `true` if `hwnd` is currently a valid, user-resizable top-level application window.
 #[must_use]
 pub fn is_manageable_hwnd(hwnd: HWND) -> bool {
-    // SAFETY: `IsWindow`, `IsWindowVisible`, and `IsIconic` safely inspect any `HWND`.
     if hwnd.is_invalid()
-        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
-        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
-        || unsafe { IsIconic(hwnd) }.as_bool()
+        || !is_live_window(hwnd)
+        || !is_visible_window(hwnd)
+        || is_minimized(hwnd)
         || is_cloaked(hwnd)
     {
         return false;
