@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/outslept/ortho/compare/v0.1.0...v1.0.0) - 2026-12-09
+
+### Added
+
+- *(config)* log unknown keys found in config.json
+- *(config)* log unknown keys found in config.json
+- *(log)* rotate the log at 512 KiB and skip it without LOCALAPPDATA
+- *(tile)* add helper to find the work area a rectangle overlaps most
+
+### Changed
+
+- *(main)* split the message loop into per-origin handlers
+- *(tray)* split into modules and drive commands from one table
+- *(build)* derive icon layout from constants
+- *(hotkey)* plan bindings separately from registering them
+- *(win)* identify tracked windows with a WindowId newtype
+- *(win)* extract monitor_info from the monitor queries
+- *(win)* compute Win32 structure sizes through one helper
+- *(main)* share config refresh between hotkey and tray handlers
+
+### Documentation
+
+- *(readme)* document logging, CLI usage and build prerequisites
+
+### Fixed
+
+- *(app)* narrow IPC filter, honour StartupApproved, share catalog
+- *(app)* show real shortcuts, drop CWD config, add CLI usage
+- *(tray)* exit when the tray cannot be created
+- *(win)* remove width sentinel and tolerate non-Unicode CLI args
+- *(main)* log panics and report a failed instance mutex
+- *(config)* report an invalid config at startup and recover from it
+- *(win)* harden window identity, DWM guard and cloaked-window checks
+- *(main)* do not retarget hotkeys to the last active window
+- *(win)* evict the oldest restore entry after a slot is reused
+- *(win)* restore windows onto the monitor they were saved on
+- *(tile)* stop map_rect_between_screens panicking on empty targets
+
+### Internal
+
+- *(release)* set version to 1.0.0
+- *(deps)* update serde and serde_json to patched releases
+- *(lint)* document unsafe blocks in win
+- *(cargo)* deny undocumented unsafe and unwrap in non-test code
+
 ## [0.1.0](https://github.com/outslept/ortho/releases/tag/v0.1.0) - 2026-11-26
 
 ### Added
