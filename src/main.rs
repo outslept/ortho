@@ -11,9 +11,12 @@ pub mod win;
 
 use std::any::Any;
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::process::ExitCode;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage, WM_HOTKEY,
@@ -22,7 +25,7 @@ use windows::core::{HSTRING, h};
 
 use crate::config::ConfigManager;
 use crate::hotkey::{Command, HotkeyRegistry};
-use crate::tray::{Tray, TrayEvent, WM_APP_TRAY_CMD};
+use crate::tray::{Tray, TrayEvent, WM_APP_TRAY_CMD, WM_APP_TRAY_MENU};
 use crate::win::RestoreHistory;
 
 /// Guard that holds the single-instance OS mutex for the lifetime of the process.
@@ -105,6 +108,62 @@ fn cli_command(arg: &OsStr) -> Option<usize> {
     arg.to_str().and_then(tray::parse_cli_arg)
 }
 
+/// What the first command-line argument asks for.
+enum CliRequest {
+    /// Print the usage text.
+    Help,
+    /// Deliver the command with this identifier to the running instance.
+    Send(usize),
+    /// The argument names nothing.
+    Unknown,
+}
+
+fn cli_request(arg: &OsStr) -> CliRequest {
+    if let Some(cmd_id) = cli_command(arg) {
+        return CliRequest::Send(cmd_id);
+    }
+    if arg.to_str().is_some_and(tray::is_help_arg) { CliRequest::Help } else { CliRequest::Unknown }
+}
+
+/// Writes `text` to the console of the parent process.
+///
+/// A release build has no console of its own, so the standard handles are empty; this attaches
+/// to the console of the shell that started us and writes to it directly, which means the
+/// text bypasses any redirection. It prints nothing when there is no parent console.
+fn console_print(text: &str) {
+    // SAFETY: `AttachConsole` only changes which console this process is attached to; it
+    // fails harmlessly when a console is already attached (debug builds).
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    if let Ok(mut console) = OpenOptions::new().write(true).open("CONOUT$") {
+        let _ = console.write_all(text.as_bytes());
+    }
+}
+
+/// Runs the command-line client for `arg` and returns the process exit code:
+/// `0` done, `1` no running instance was reached, `2` unknown command.
+fn run_cli(arg: &OsStr) -> ExitCode {
+    match cli_request(arg) {
+        CliRequest::Help => {
+            console_print(&tray::cli_usage());
+            ExitCode::SUCCESS
+        }
+        CliRequest::Send(cmd_id) => {
+            if tray::send_ipc_command(cmd_id) {
+                ExitCode::SUCCESS
+            } else {
+                console_print(
+                    "orthowm: cannot reach a running Ortho; start it without arguments\n",
+                );
+                ExitCode::FAILURE
+            }
+        }
+        CliRequest::Unknown => {
+            console_print(&format!("orthowm: unknown command\n\n{}", tray::cli_usage()));
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// Where a window command came from; decides which window it acts on.
 #[derive(Clone, Copy)]
 enum Origin {
@@ -143,6 +202,13 @@ impl App {
         }
     }
 
+    /// Handles `WM_APP_TRAY_MENU`; `hwnd` is the tray window the menu belongs to.
+    fn on_tray_menu(&mut self, hwnd: HWND) {
+        // Refresh first so the menu shows the shortcuts of the file as it is now.
+        self.refresh_config();
+        tray::show_menu(hwnd, &self.hotkeys);
+    }
+
     /// Handles `WM_APP_TRAY_CMD`; `wparam` carries the command identifier.
     fn on_tray_cmd(&mut self, wparam: usize) {
         self.refresh_config();
@@ -151,9 +217,10 @@ impl App {
         };
         match event {
             TrayEvent::Window(cmd) => self.run(cmd, Origin::Tray),
-            TrayEvent::OpenConfig => {
-                tray::open_config_in_editor(self.config_mgr.path());
-            }
+            TrayEvent::OpenConfig => match self.config_mgr.path() {
+                Some(path) => tray::open_config_in_editor(path),
+                None => log::line("no config file to open: APPDATA is not set"),
+            },
             TrayEvent::ToggleStartup => {
                 tray::toggle_startup();
             }
@@ -192,12 +259,7 @@ fn main() -> ExitCode {
     install_panic_hook();
 
     if let Some(arg) = std::env::args_os().nth(1) {
-        if let Some(cmd_id) = cli_command(&arg)
-            && tray::send_ipc_command(cmd_id)
-        {
-            return ExitCode::SUCCESS;
-        }
-        return ExitCode::FAILURE;
+        return run_cli(&arg);
     }
 
     let _instance = match acquire_single_instance() {
@@ -239,9 +301,11 @@ fn main() -> ExitCode {
 
         match msg.message {
             WM_HOTKEY => app.on_hotkey(msg.wParam.0),
-            // Posted to the tray window but handled here: `tray_wnd_proc` never sees this
-            // message, so this arm must stay ahead of `DispatchMessageW`.
+            // The two tray messages are posted to the tray window but handled here:
+            // `tray_wnd_proc` never sees them, so these arms must stay ahead of
+            // `DispatchMessageW`.
             WM_APP_TRAY_CMD => app.on_tray_cmd(msg.wParam.0),
+            WM_APP_TRAY_MENU => app.on_tray_menu(msg.hwnd),
             _ => {
                 // SAFETY: `msg` was populated by `GetMessageW` on the current thread.
                 let _ = unsafe { TranslateMessage(&raw const msg) };

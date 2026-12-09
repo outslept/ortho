@@ -56,13 +56,9 @@ struct Plan<'a> {
     skipped: Vec<(&'a str, SkipReason)>,
 }
 
-/// Decides which hotkeys of `cfg` are registered, without touching the OS.
-///
-/// Blank and `"none"` specifications are left out silently. Invalid ones and ones that repeat
-/// an earlier combination are reported in `skipped`. Identifiers follow the table order, so a
-/// command keeps its identifier whatever happens to the other commands.
-fn plan_bindings(cfg: &HotkeysConfig) -> Plan<'_> {
-    let table: [(&str, Command); COMMAND_COUNT] = [
+/// Every configurable command with its specification, in identifier order.
+fn command_table(cfg: &HotkeysConfig) -> [(&str, Command); COMMAND_COUNT] {
+    [
         (&cfg.left, Command::Tile(Action::Left)),
         (&cfg.right, Command::Tile(Action::Right)),
         (&cfg.top, Command::Tile(Action::Top)),
@@ -77,10 +73,17 @@ fn plan_bindings(cfg: &HotkeysConfig) -> Plan<'_> {
         (&cfg.restore, Command::Restore),
         (&cfg.prev_monitor, Command::PrevMonitor),
         (&cfg.next_monitor, Command::NextMonitor),
-    ];
+    ]
+}
 
+/// Decides which hotkeys of `cfg` are registered, without touching the OS.
+///
+/// Blank and `"none"` specifications are left out silently. Invalid ones and ones that repeat
+/// an earlier combination are reported in `skipped`. Identifiers follow the table order, so a
+/// command keeps its identifier whatever happens to the other commands.
+fn plan_bindings(cfg: &HotkeysConfig) -> Plan<'_> {
     let mut plan = Plan { bindings: Vec::with_capacity(COMMAND_COUNT), skipped: Vec::new() };
-    for (id, (spec, cmd)) in (1_i32..).zip(table) {
+    for (id, (spec, cmd)) in (1_i32..).zip(command_table(cfg)) {
         let trimmed = spec.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
             continue;
@@ -98,12 +101,21 @@ fn plan_bindings(cfg: &HotkeysConfig) -> Plan<'_> {
     plan
 }
 
+/// A hotkey the OS accepted.
+#[derive(Debug)]
+struct Bound {
+    id: i32,
+    cmd: Command,
+    /// The trimmed specification it was registered from, e.g. `"ctrl+alt+left"`.
+    spec: String,
+}
+
 /// Active global hotkeys registered on the current Win32 thread.
 ///
 /// Automatically unregisters all bound hotkeys when dropped or rebound.
 #[derive(Debug, Default)]
 pub struct HotkeyRegistry {
-    bindings: Vec<(i32, Command)>,
+    bindings: Vec<Bound>,
     active_config: Option<HotkeysConfig>,
 }
 
@@ -140,7 +152,7 @@ impl HotkeyRegistry {
             // SAFETY: `None` associates the hotkey with the calling thread's message queue,
             // and `id` is a positive thread-unique hotkey identifier.
             match unsafe { RegisterHotKey(None, id, mods | MOD_NOREPEAT, vk) } {
-                Ok(()) => self.bindings.push((id, cmd)),
+                Ok(()) => self.bindings.push(Bound { id, cmd, spec: spec.trim().to_owned() }),
                 Err(e) => crate::log::line(&format!("RegisterHotKey({spec:?}) failed: {e}")),
             }
         }
@@ -149,14 +161,24 @@ impl HotkeyRegistry {
     /// Resolves a `WM_HOTKEY` identifier (`wParam`) to its corresponding [`Command`].
     #[must_use]
     pub fn command_for_id(&self, id: i32) -> Option<Command> {
-        self.bindings.iter().find(|&&(bound_id, _)| bound_id == id).map(|&(_, cmd)| cmd)
+        self.bindings.iter().find(|b| b.id == id).map(|b| b.cmd)
+    }
+
+    /// The shortcut `cmd` is registered under, written for display (`"Ctrl+Alt+Left"`).
+    ///
+    /// `None` when the command has no hotkey: disabled, invalid, a duplicate, or refused by
+    /// the OS.
+    #[must_use]
+    pub fn shortcut_for(&self, cmd: Command) -> Option<String> {
+        self.bindings.iter().find(|b| b.cmd == cmd).map(|b| display_spec(&b.spec))
     }
 
     /// Unregisters all active hotkeys from the OS.
     fn unregister_all(&mut self) {
-        for &(id, _) in &self.bindings {
-            // SAFETY: `id` was previously registered on the calling thread via `RegisterHotKey`.
-            let _ = unsafe { UnregisterHotKey(None, id) };
+        for b in &self.bindings {
+            // SAFETY: `b.id` was previously registered on the calling thread via
+            // `RegisterHotKey`.
+            let _ = unsafe { UnregisterHotKey(None, b.id) };
         }
         self.bindings.clear();
     }
@@ -189,7 +211,6 @@ pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
         if raw_token.is_empty() || raw_token.len() > MAX_TOKEN_LEN || !raw_token.is_ascii() {
             return None;
         }
-
         for (dst, &src) in buf.iter_mut().zip(raw_token.as_bytes()) {
             *dst = src.to_ascii_lowercase();
         }
@@ -255,6 +276,21 @@ fn parse_function_key(key: &str) -> Option<u32> {
     if (1..=24).contains(&num) { Some(u32::from(VK_F1.0) + (num - 1)) } else { None }
 }
 
+/// Writes a specification for display: every token capitalised, e.g. `"Ctrl+Alt+Left"`.
+fn display_spec(spec: &str) -> String {
+    let tokens: Vec<String> = spec
+        .split('+')
+        .map(|token| {
+            let mut token = token.trim().to_ascii_lowercase();
+            if let Some(first) = token.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            token
+        })
+        .collect();
+    tokens.join("+")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,9 +331,7 @@ mod tests {
             bottom: String::from("ctrl+alt+nonsense"),
             ..HotkeysConfig::default()
         };
-
         let plan = plan_bindings(&cfg);
-
         let ids: Vec<i32> = plan.bindings.iter().map(|b| b.id).collect();
         assert_eq!(ids, [1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(plan.bindings[0].cmd, Command::Tile(Action::Left));
@@ -352,5 +386,27 @@ mod tests {
         );
         assert_eq!(parse_hotkey("ctrl+ctrl+a"), Some((MOD_CONTROL, u32::from(b'A'))));
         assert_eq!(parse_hotkey("ctrl+="), Some((MOD_CONTROL, u32::from(VK_OEM_PLUS.0))));
+    }
+
+    #[test]
+    fn display_spec_capitalises_every_token_and_trims() {
+        assert_eq!(display_spec("ctrl+alt+win+left"), "Ctrl+Alt+Win+Left");
+        assert_eq!(display_spec(" CTRL + alt+F12 "), "Ctrl+Alt+F12");
+    }
+
+    #[test]
+    fn shortcut_for_shows_the_registered_spec_of_a_command_only() {
+        // Built by hand so the test does not need the OS to accept a hotkey; dropping the
+        // registry asks the OS to unregister an id it never had, which is harmless.
+        let registry = HotkeyRegistry {
+            bindings: vec![Bound {
+                id: i32::MAX,
+                cmd: Command::Restore,
+                spec: String::from("ctrl+alt+backspace"),
+            }],
+            active_config: None,
+        };
+        assert_eq!(registry.shortcut_for(Command::Restore).as_deref(), Some("Ctrl+Alt+Backspace"));
+        assert_eq!(registry.shortcut_for(Command::PrevMonitor), None);
     }
 }

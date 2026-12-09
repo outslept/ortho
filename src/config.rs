@@ -6,8 +6,12 @@
 //! timestamp and byte size `(mtime, size)` and re-parses the JSON only when the metadata changes.
 //! If the user saves malformed JSON, the error is logged, the stamp is not advanced, and the
 //! last known-good [`Config`] remains active.
+//!
+//! When `APPDATA` is not set there is no file at all: the defaults stay active, nothing is
+//! written and nothing is reloaded.
 
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -125,7 +129,8 @@ impl std::error::Error for ConfigError {
 /// Manages `%APPDATA%\ortho\config.json` and performs zero-allocation `(mtime, size)` checks.
 #[derive(Debug)]
 pub struct ConfigManager {
-    path: PathBuf,
+    /// `None` when there is no place to keep a file: the defaults are then final.
+    path: Option<PathBuf>,
     /// Stamp of the file contents that produced `config`.
     last_stamp: Option<Stamp>,
     /// Stamp of the last malformed file that was written to the log.
@@ -136,9 +141,17 @@ pub struct ConfigManager {
 impl ConfigManager {
     /// Loads the configuration from `%APPDATA%\ortho\config.json`, creating the default
     /// file on disk if it does not yet exist.
+    ///
+    /// Without `APPDATA` the defaults are used and no file is read, written or reloaded.
     #[must_use]
     pub fn load() -> Self {
-        Self::load_from(default_config_path())
+        match default_config_path() {
+            Some(path) => Self::load_from(path),
+            None => {
+                crate::log::line("APPDATA is not set; using the default configuration");
+                Self::without_file()
+            }
+        }
     }
 
     /// Loads the configuration from an explicit `path`, creating the default file if missing.
@@ -150,10 +163,14 @@ impl ConfigManager {
         if !path.exists() {
             write_default_config(&path);
         }
-        let mut manager =
-            Self { path, last_stamp: None, reported_stamp: None, config: Config::default() };
+        let mut manager = Self { path: Some(path), ..Self::without_file() };
         manager.reload();
         manager
+    }
+
+    /// A manager that holds the default configuration and has no file behind it.
+    fn without_file() -> Self {
+        Self { path: None, last_stamp: None, reported_stamp: None, config: Config::default() }
     }
 
     /// Checks whether `config.json` has a different `(mtime, size)` stamp than the last
@@ -173,24 +190,27 @@ impl ConfigManager {
         &self.config
     }
 
-    /// Returns the filesystem path to `config.json`.
+    /// Returns the filesystem path to `config.json`, or `None` when there is no file.
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Re-reads the file when its stamp differs from the last applied one.
     ///
     /// Returns `true` when the active configuration changed.
     fn reload(&mut self) -> bool {
-        let Some(stamp) = file_stamp(&self.path) else {
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        let Some(stamp) = file_stamp(path) else {
             return false;
         };
         if self.last_stamp == Some(stamp) {
             return false;
         }
 
-        let new_config = match read_and_parse(&self.path) {
+        let new_config = match read_and_parse(path) {
             Ok(config) => config,
             Err(e) => {
                 // Do NOT advance `last_stamp`: a later fix with the same mtime/size must
@@ -215,12 +235,16 @@ impl ConfigManager {
     }
 }
 
-/// Resolves `%APPDATA%\ortho\config.json`, falling back to `./config.json` if `APPDATA` is unset.
-fn default_config_path() -> PathBuf {
-    env::var_os("APPDATA").map_or_else(
-        || PathBuf::from("config.json"),
-        |appdata| PathBuf::from(appdata).join("ortho").join("config.json"),
-    )
+/// Resolves `%APPDATA%\ortho\config.json`, or `None` if `APPDATA` is unset or empty.
+fn default_config_path() -> Option<PathBuf> {
+    config_path_in(env::var_os("APPDATA"))
+}
+
+/// Places `config.json` below the given `APPDATA` value; an empty value names no directory.
+fn config_path_in(appdata: Option<OsString>) -> Option<PathBuf> {
+    appdata
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("ortho").join("config.json"))
 }
 
 /// Writes the pretty-printed default configuration to `path`, creating parent directories
@@ -324,7 +348,6 @@ mod tests {
         // The file is already malformed when the manager starts.
         fs::write(&path, bad_payload).unwrap();
         let bad_mtime = fs::metadata(&path).unwrap().modified().unwrap();
-
         let mut mgr = ConfigManager::load_from(path.clone());
         assert_eq!(mgr.config().gap, DEFAULT_GAP);
 
@@ -334,10 +357,27 @@ mod tests {
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_modified(bad_mtime).unwrap();
         drop(file);
-
         assert!(mgr.reload_if_changed());
         assert_eq!(mgr.config().gap, 32);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_path_needs_a_non_empty_appdata() {
+        assert_eq!(config_path_in(None), None);
+        assert_eq!(config_path_in(Some(OsString::new())), None);
+
+        let appdata = "C:\\Users\\someone\\AppData\\Roaming";
+        let expected = PathBuf::from(appdata).join("ortho").join("config.json");
+        assert_eq!(config_path_in(Some(OsString::from(appdata))), Some(expected));
+    }
+
+    #[test]
+    fn manager_without_a_file_keeps_defaults_and_never_reloads() {
+        let mut mgr = ConfigManager::without_file();
+        assert_eq!(mgr.path(), None);
+        assert_eq!(mgr.config(), &Config::default());
+        assert!(!mgr.reload_if_changed());
     }
 }

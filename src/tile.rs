@@ -8,7 +8,7 @@ pub const TOLERANCE: u32 = 2;
 const SNAP_COUNT: usize = 20;
 
 /// Percentage of screen width and height covered by [`Action::Almost`].
-const ALMOST_PERCENT: i32 = 85;
+pub const ALMOST_PERCENT: i32 = 85;
 
 /// Number of steps in the press cycle of [`Action::Left`] and its siblings.
 const CYCLE_LEN: usize = 3;
