@@ -43,13 +43,16 @@
 
 ## usage & tray
 
-run `orthowm.exe`. it runs silently in the background and adds an icon to the system tray:
-- **tray menu** - trigger any tile action with the mouse, open `config.json`, or toggle **launch at login**.
+run `orthowm.exe`. it runs silently in the background and adds an icon to the system tray. only one instance runs at a time.
+
+- **tray menu** - trigger any tile action with the mouse (the current shortcut is shown next to each item), open `config.json`, toggle **launch at login**, or **quit**.
+- **launch at login** - shown as enabled only when ortho is registered and not disabled in windows settings (apps → startup / task manager → startup).
 - **elevated windows** - to tile administrator windows (e.g. task manager, elevated terminal), run `orthowm.exe` as administrator.
+- **log** - `%localappdata%\ortho\ortho.log`, rotated at 512 kb (the previous file is kept with an `.old` suffix). errors and config warnings end up here.
 
 ## config
 
-stored at `%appdata%\ortho\config.json`. created automatically on first run and hot-reloaded on keypress when modified.
+stored at `%appdata%\ortho\config.json`. created automatically on first run and hot-reloaded on keypress when modified. no other location is searched (in particular, not the current directory).
 
 ```json
 {
@@ -75,6 +78,7 @@ stored at `%appdata%\ortho\config.json`. created automatically on first run and 
 
 - **`gap`** - logical margin in pixels at 96 dpi (`0..=128`, scaled automatically per monitor dpi). set to `0` for seamless edge-to-edge tiling.
 - **`hotkeys`** - modifiers (`ctrl`, `alt`, `shift`, `win`) + key (`a`–`z`, `0`–`9`, `f1`–`f24`, `left`, `right`, `up`, `down`, `enter`, `backspace`, `space`, `tab`, `esc`, `home`, `end`, `pgup`, `pgdn`, `del`, `plus`, `minus`). set to `"none"` to disable.
+- **unknown keys** - misspelled or unsupported keys are ignored and listed in the log, for example `config.json: ignoring unknown keys: gapp, hotkeys.lefft`.
 
 ## cli
 
@@ -97,12 +101,23 @@ orthowm <command>
 | `config` | `cfg` | open `config.json` in default editor |
 | `startup` | `autostart` | toggle launch at login |
 | `quit` | `exit`, `stop`, `q` | stop running instance |
+| `help` | `-h`, `--help`, `?` | print the command list |
+
+the command list is printed to the parent console. exit codes:
+
+| code | meaning |
+| :--- | :--- |
+| `0` | command delivered (or help printed) |
+| `1` | no running instance could be reached |
+| `2` | unknown command |
 
 ## build
 
 requires **rust 1.88+** (2024 edition).
 
 ```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
